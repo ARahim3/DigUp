@@ -55,6 +55,22 @@ final class ZipArchive {
 
     init(_ url: URL) throws {
         reader = try FileReader(url)
+        // miniz reads a bad central directory from a broken or truncated file (a .docx that is really an OLE2
+        // compound document — magic D0 CF 11 E0 —, or a zip cut short by a half-synced cloud file) and can crash
+        // rather than fail. Reject anything that isn't a well-formed zip before miniz sees it: the local header and,
+        // crucially, the end-of-central-directory record ("PK\x05\x06" in the last 64 KiB; a zip without one is
+        // truncated, and that's exactly what trips miniz's reader).
+        var header = [UInt8](repeating: 0, count: 4)
+        guard reader.size >= 22, reader.read(at: 0, into: &header, count: 4) == 4,
+              header[0] == 0x50, header[1] == 0x4B else {
+            throw ExtractError.unreadable("not a zip file")
+        }
+        let eocdStart = reader.size > 65_536 ? reader.size - 65_536 : 0
+        var tail = [UInt8](repeating: 0, count: Int(reader.size - eocdStart))
+        _ = reader.read(at: eocdStart, into: &tail, count: tail.count)
+        guard zipHasEndOfCentralDirectory(tail) else {
+            throw ExtractError.unreadable("not a zip file (truncated)")
+        }
         zip.initialize(to: mz_zip_archive())
         zip.pointee.m_pIO_opaque = reader.opaque
         zip.pointee.m_pRead = { opaque, offset, buffer, count in
@@ -90,6 +106,16 @@ final class ZipArchive {
         defer { mz_free(bytes) }
         return Array(UnsafeRawBufferPointer(start: bytes, count: size).bindMemory(to: UInt8.self))
     }
+}
+
+/// A zip always ends with its end-of-central-directory record, "PK\x05\x06", the anchor miniz needs to read the central
+/// directory. Without it the file is cut short and miniz can crash; a scan of the tail catches that.
+private func zipHasEndOfCentralDirectory(_ tail: [UInt8]) -> Bool {
+    guard tail.count >= 4 else { return false }
+    for i in stride(from: tail.count - 4, through: 0, by: -1) {
+        if tail[i] == 0x50, tail[i + 1] == 0x4B, tail[i + 2] == 0x05, tail[i + 3] == 0x06 { return true }
+    }
+    return false
 }
 
 /// Rich Text Format, read for its words: control words dropped (paragraphs and lines kept as line breaks), escapes
