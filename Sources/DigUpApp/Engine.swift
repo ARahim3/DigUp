@@ -42,6 +42,9 @@ nonisolated struct EngineStatus: Sendable, Equatable {
     /// What the last sync left out under each chosen folder, by reason (files inside code projects, other types, cloud
     /// placeholders…), for the Folders tab.
     var leftOut: [String: [String: Int]] = [:]
+    /// Files only in the cloud under each chosen folder, whether or not `fetchCloud` reads them: the Folders tab says
+    /// how many there are either way.
+    var cloudOnly: [String: Int] = [:]
     /// The code index, when code search is on.
     var code = Code()
 
@@ -142,6 +145,10 @@ nonisolated final class Engine: @unchecked Sendable {
     private var excludedTypes: [String]
     private var codeRoots: [URL]
     private var codeExcluded: [URL]
+    private var fetchCloud: Bool
+    /// Paths the helper downloaded or evicted for reading (`fetchCloud`), with when: their FSEvents changes aren't
+    /// changes to index (a first pass would otherwise sync after every file). Pruned in `foldersChanged`.
+    private var cloudNoise: [String: Date] = [:]
 
     // indexQueue only
     /// Code search was turned off: the code index goes once no helper has it open.
@@ -178,6 +185,7 @@ nonisolated final class Engine: @unchecked Sendable {
         roots = settings.roots
         excluded = settings.excludedFolders
         excludedTypes = settings.excludedTypes
+        fetchCloud = settings.fetchCloud
         codeRoots = settings.codeRoots
         codeExcluded = settings.codeExcluded
         codeQuietSeconds = settings.codeQuietSeconds
@@ -287,6 +295,21 @@ nonisolated final class Engine: @unchecked Sendable {
         watchQueue.async { [self] in startWatching() }
         indexQueue.async { [self] in
             pruneWanted = true
+            if helper != nil {
+                restartHelper = true
+                stopHelper()
+            } else {
+                startHelper()
+            }
+        }
+    }
+
+    /// Read files only in the cloud (`fetchCloud`). The helper restarts with the setting: a sync then takes the
+    /// placeholders in, or lets go of them when it's turned off again.
+    func setFetchCloud(_ on: Bool) {
+        lock.withLock { fetchCloud = on }
+        log("cloud: \(on ? "reading files only in the cloud" : "skipping files only in the cloud")")
+        indexQueue.async { [self] in
             if helper != nil {
                 restartHelper = true
                 stopHelper()
@@ -463,15 +486,28 @@ nonisolated final class Engine: @unchecked Sendable {
     /// indexes (databases, logs, temp files) don't count: each sync rereads every folder.
     private func foldersChanged(_ changes: [FolderWatcher.Change]) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let types = Set(lock.withLock { excludedTypes })
+        let (types, noise) = lock.withLock { () -> (Set<String>, Set<String>) in
+            let cutoff = Date().addingTimeInterval(-30)
+            cloudNoise = cloudNoise.filter { $0.value >= cutoff }
+            return (Set(excludedTypes), Set(cloudNoise.keys))
+        }
         let paths = changes.filter { change in
-            watchedRoots.contains { Rules.isWalked(change.path, root: $0, home: home, excluded: watchedSkips) }
+            !noise.contains(change.path)
+                && watchedRoots.contains { Rules.isWalked(change.path, root: $0, home: home, excluded: watchedSkips) }
                 && Rules.changeMayMatter(change.path, isFolder: change.isFolder, excludedExtensions: types)
         }.map(\.path)
         guard !paths.isEmpty else { return }
         log("watch: \(paths.count) changed (\((paths.first as NSString?)?.lastPathComponent ?? ""))")
         syncDebounce?.cancel()
         let work = DispatchWorkItem { [self] in
+            // A `cloud` event can arrive just after the FSEvents callback: look again before a full crawl.
+            let fresh = lock.withLock { () -> [String] in
+                paths.filter { path in
+                    guard let seen = cloudNoise[path] else { return true }
+                    return Date().timeIntervalSince(seen) > 30
+                }
+            }
+            guard !fresh.isEmpty else { return }
             indexQueue.async { [self] in requestSync() }
         }
         syncDebounce = work
@@ -487,9 +523,11 @@ nonisolated final class Engine: @unchecked Sendable {
     /// 50 new files on any power source, then the backfill if the power policy allows; it exits a minute after
     /// its last file. Before the model has downloaded it only syncs (file names become searchable) and exits.
     private func startHelper() {
-        let (roots, excluded, types, paused, backfill): ([URL], [URL], [String], Bool, Bool) = lock.withLock {
-            (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil, backfillBlocker == nil)
-        }
+        let (roots, excluded, types, paused, backfill, fetchCloud): ([URL], [URL], [String], Bool, Bool, Bool)
+            = lock.withLock {
+                (self.roots, self.excluded, self.excludedTypes, self.paused || heldUntil != nil, backfillBlocker == nil,
+                 self.fetchCloud)
+            }
         let (codeRoots, codeExcluded) = lock.withLock { (self.codeRoots, self.codeExcluded) }
         guard helper == nil, !paused else {
             // Paused, or outside the set hours: the next start syncs. Launched outside them, it never started.
@@ -510,6 +548,7 @@ nonisolated final class Engine: @unchecked Sendable {
         if pruneWanted { arguments.append("--prune") }
         for folder in excluded { arguments += ["--exclude", folder.path] }
         for type in types { arguments += ["--exclude-ext", type] }
+        if fetchCloud { arguments.append("--fetch-cloud") }
         for folder in codeRoots { arguments += ["--code-root", folder.path] }
         for folder in codeExcluded { arguments += ["--code-exclude", folder.path] }
         // Dev runs can give the helper more (-debugHelperArgs "--time-limit 0": its watchdog stops on every file).
@@ -604,10 +643,13 @@ nonisolated final class Engine: @unchecked Sendable {
             }
             applyCounts(event)
             if let leftOut = event["left_out"] as? [String: [String: Int]] { update { $0.leftOut = leftOut } }
+            if let cloudOnly = event["cloud_only"] as? [String: Int] { update { $0.cloudOnly = cloudOnly } }
             update { if case .syncing = $0.activity { $0.activity = .idle } }
             if int("new") > 0 { update { $0.activity = .indexing(done: 0, total: int("new")) } }
             log("sync: \(int("added")) new · \(int("changed")) changed · \(int("moved")) moved · "
-                + "\(int("removed")) removed · \(int("unchanged")) unchanged in \(int("ms")) ms")
+                + "\(int("removed")) removed · \(int("unchanged")) unchanged"
+                + (int("retried") > 0 ? " · \(int("retried")) cloud retried" : "")
+                + " in \(int("ms")) ms")
         case "file":
             let (done, total) = (int("done"), int("total"))
             update { $0.activity = .indexing(done: done, total: total) }
@@ -653,6 +695,9 @@ nonisolated final class Engine: @unchecked Sendable {
             log("indexer: \(int("files")) files under folders no longer chosen left the index")
         case "reindex":
             log("indexer: the model or settings changed, indexing everything again (was: \(event["from"] as? String ?? "?"))")
+        case "cloud":
+            // A download or eviction DigUp asked for (`fetchCloud`) isn't a change to index: the watcher ignores it.
+            if let path = event["path"] as? String { lock.withLock { cloudNoise[path] = Date() } }
         case "error":
             log("indexer: \(event["message"] as? String ?? "error")")
             update {
@@ -903,6 +948,8 @@ nonisolated final class Engine: @unchecked Sendable {
         /// What the last sync never queued from this folder, by reason (the crawl's `leftOut`).
         var leftOut: [String: Int] = [:]
         var leftOutCount: Int { leftOut.values.reduce(0, +) }
+        /// Files only in the cloud under this folder (the crawl's `cloudOnly`), read or not.
+        var cloudOnly = 0
         var id: String { path }
     }
 
@@ -910,14 +957,16 @@ nonisolated final class Engine: @unchecked Sendable {
     func rootSummaries(code: Bool = false) async -> [RootSummary] {
         await withCheckedContinuation { continuation in
             searchQueue.async { [self] in
-                let (unreadable, leftOut) = lock.withLock {
-                    (Set(code ? status.code.unreadableRoots : status.unreadableRoots), code ? [:] : status.leftOut)
+                let (unreadable, leftOut, cloudOnly) = lock.withLock {
+                    (Set(code ? status.code.unreadableRoots : status.unreadableRoots), code ? [:] : status.leftOut,
+                     code ? [:] : status.cloudOnly)
                 }
                 let store = code ? codeStore : searchStore
                 let summaries = lock.withLock { code ? codeRoots : roots }.map { root -> RootSummary in
                     var summary = RootSummary(path: root.path, missing: !AppSettings.isFolder(root),
                                               unreadable: unreadable.contains(root.path))
                     summary.leftOut = leftOut[root.path] ?? leftOut[FolderSelection.realPath(root.path)] ?? [:]
+                    summary.cloudOnly = cloudOnly[root.path] ?? cloudOnly[FolderSelection.realPath(root.path)] ?? 0
                     for file in (try? store?.files(under: [root.path])) ?? [] {
                         summary.files += 1
                         summary.kinds[file.kind, default: 0] += 1

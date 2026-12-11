@@ -12,6 +12,73 @@ public enum IndexerError: Error, CustomStringConvertible {
     }
 }
 
+/// The calls reading a file that's only in the cloud needs: download it, then make it a placeholder again.
+protocol CloudFileAccess: Sendable {
+    func isDataless(_ path: String) -> Bool
+    func download(_ path: String, timeout: TimeInterval) -> Bool
+    func evict(_ path: String) -> Bool
+}
+
+/// The platform's own calls (`Files+Apple`: iCloud Drive and File Providers; elsewhere downloading is off, so this
+/// is never reached).
+struct SystemCloudFiles: CloudFileAccess {
+    func isDataless(_ path: String) -> Bool { FileSystem.info(of: path)?.dataless ?? false }
+    func download(_ path: String, timeout: TimeInterval) -> Bool { FileSystem.download(path, timeout: timeout) }
+    func evict(_ path: String) -> Bool { FileSystem.evict(path) }
+}
+
+/// `IndexOptions.fetchCloud`'s reading half: a placeholder is downloaded just before it's read, and made a placeholder
+/// again once the reader has what it needs, so the disk ends up as full as it was. What was downloaded by someone else
+/// (the user opened it) is left alone. A failed download holds the other placeholders back for `cooldown`: offline,
+/// nothing else is going to come either, and every file waiting its turn would take the full timeout.
+final class CloudReader: @unchecked Sendable {
+    enum Ready {
+        case local(ours: Bool)
+        case failed(String)
+    }
+
+    var access: any CloudFileAccess = SystemCloudFiles()
+    /// Told about each download and eviction ("downloaded", "evicted", "failed", "cooling down"): the app's folder
+    /// watcher ignores those paths (a download isn't a change to index).
+    var report: ((String, String) -> Void)?
+    let cooldown: TimeInterval
+
+    private let lock = NSLock()
+    private var failedAt: Date?
+
+    init(cooldown: TimeInterval = 300) {
+        self.cooldown = cooldown
+    }
+
+    /// Downloads `path` when it's a placeholder. `.local(ours:)`: ready to read; `ours` says this call downloaded it,
+    /// so it's this reader's to evict again. `.failed`: a reason fit for the file's detail (it starts with
+    /// "in the cloud:", which the next sync looks for).
+    func materialize(_ path: String, size: Int64) -> Ready {
+        guard access.isDataless(path) else { return .local(ours: false) }
+        if lock.withLock({ failedAt.map { Date().timeIntervalSince($0) < cooldown } ?? false }) {
+            report?(path, "cooling down")
+            return .failed("in the cloud: waiting for the network")
+        }
+        // Timeout under the watchdog's 15 minutes: 60 s plus the file at 256 KB/s, at most 10 minutes.
+        let timeout = min(600, 60 + Double(size) / (256 * 1024))
+        let started = Date()
+        guard access.download(path, timeout: timeout) else {
+            lock.withLock { failedAt = Date() }
+            report?(path, "failed")
+            let took = Date().timeIntervalSince(started)
+            return .failed(took >= timeout - 1 ? "in the cloud: download timed out" : "in the cloud: download failed")
+        }
+        lock.withLock { failedAt = nil }
+        report?(path, "downloaded")
+        return .local(ours: true)
+    }
+
+    /// Makes a file this reader downloaded a placeholder again. False from the provider: it stays local.
+    func evict(_ path: String) {
+        if access.evict(path) { report?(path, "evicted") }
+    }
+}
+
 /// Keeps the index in step with the chosen folders, then extracts and embeds whatever is pending.
 ///
 /// Model work goes to an `Embedder` (made on first use, freed by `closeWorker`). Extraction (ImageIO, Vision, PDFKit,
@@ -19,6 +86,8 @@ public enum IndexerError: Error, CustomStringConvertible {
 public final class Indexer {
     public struct SyncSummary: Sendable {
         public var added = 0, changed = 0, moved = 0, removed = 0, unchanged = 0
+        /// Files whose download from the cloud failed last time, tried again by this sync (unchanged on disk).
+        public var retried = 0
         public var crawl: CrawlReport
         /// Files this sync queued for embedding (new or changed), so a watcher can index exactly those first.
         public var queued: [Int64] = []
@@ -51,6 +120,13 @@ public final class Indexer {
     /// is kept.
     public var costsFolder: URL?
     private var measured = MeasuredCosts()
+
+    /// Reading files only in the cloud (`IndexOptions.fetchCloud`): downloads them first, evicts them after.
+    let cloud = CloudReader()
+    /// Reports each cloud download and eviction (path, state), for the app's watcher to ignore those paths.
+    public var onCloud: ((String, String) -> Void)? {
+        didSet { cloud.report = onCloud }
+    }
 
     public init(store: IndexStore, options: IndexOptions, makeEmbedder: @escaping () throws -> any Embedder) throws {
         self.store = store
@@ -105,6 +181,12 @@ public final class Indexer {
                     if row.size != file.size || abs(row.mtime - file.mtime) > 0.001 || row.kind != file.kind {
                         try store.requeue(row.id, as: file)
                         summary.changed += 1
+                        summary.queued.append(row.id)
+                    } else if row.state == "failed", row.detail?.hasPrefix("in the cloud:") == true {
+                        // A download that failed (offline, timed out) left the file as it was: try it again now,
+                        // rather than wait for the file itself to change. (`fetchCloud` only.)
+                        try store.requeue(row.id, as: file)
+                        summary.retried += 1
                         summary.queued.append(row.id)
                     } else {
                         summary.unchanged += 1
@@ -392,17 +474,28 @@ public final class Indexer {
         let pending = PendingBatch()
         jobsPrepared += 1
         let (options, folder) = (options, scratch.appendingPathComponent("batch-\(jobsPrepared)"))
+        let cloud: CloudReader? = options.fetchCloud ? cloud : nil   // the code index never reads the cloud
         preparing.async {
-            pending.fulfill(Self.prepare(job, options: options, into: folder))
+            pending.fulfill(Self.prepare(job, options: options, into: folder, cloud: cloud))
         }
         return pending
     }
 
-    static func prepare(_ job: Job, options: IndexOptions, into folder: URL) -> Prepared {
+    /// Downloads `file` when it's only in the cloud. nil: it's here, and `ours` says this reader downloaded it (so
+    /// it's this reader's to evict again after reading).
+    private static func materialize(_ file: FileRecord, cloud: CloudReader?) -> (failure: Outcome?, ours: Bool) {
+        guard let cloud else { return (nil, false) }
+        switch cloud.materialize(file.path, size: file.size) {
+        case .failed(let detail): return (Outcome(state: "failed", detail: detail), false)
+        case .local(let ours): return (nil, ours)
+        }
+    }
+
+    static func prepare(_ job: Job, options: IndexOptions, into folder: URL, cloud: CloudReader? = nil) -> Prepared {
         let batch = job.files
         var prepared = Prepared(batch: batch, step: job.step, folder: folder)
         let url = URL(fileURLWithPath: batch[0].path)
-        startReading(batch[0].path)
+        startReading(batch[0].path)   // a download that doesn't come counts too
         defer { readingLock.withLock { reading = nil } }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -412,6 +505,12 @@ public final class Indexer {
                 var ready: [ReadyImage] = []
                 for (slot, file) in batch.enumerated() {
                     let url = URL(fileURLWithPath: file.path)
+                    let cloudRead = materialize(file, cloud: cloud)
+                    if let failure = cloudRead.failure {
+                        prepared.outcomes[slot] = failure
+                        continue
+                    }
+                    defer { if cloudRead.ours { cloud?.evict(file.path) } }
                     startReading(file.path)
                     do {
                         let image = try ImageExtractor.prepare(url, maxPixel: screenshot ? 1536 : 1024,
@@ -429,6 +528,14 @@ public final class Indexer {
                 }
                 prepared.payload = .images(screenshot: screenshot, ready: ready)
             case .pdf:
+                let cloudRead = materialize(batch[0], cloud: cloud)
+                if let failure = cloudRead.failure {
+                    prepared.outcomes[0] = failure
+                    prepared.payload = .nothing
+                    return prepared
+                }
+                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                startReading(batch[0].path)
                 // Long PDFs (books) get their first pages now and the rest after everything else.
                 var wanted = 0..<0
                 let read = try PDFExtractor.pages(of: url, range: { total in
@@ -438,6 +545,14 @@ public final class Indexer {
                 }, minText: options.minPageText, renderPixels: 1400, to: folder)
                 prepared.payload = .pdf(pages: read.pages, read: wanted, total: read.total, title: read.title)
             case .doc:
+                let cloudRead = materialize(batch[0], cloud: cloud)
+                if let failure = cloudRead.failure {
+                    prepared.outcomes[0] = failure
+                    prepared.payload = .nothing
+                    return prepared
+                }
+                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                startReading(batch[0].path)
                 // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
                 let text = try DocExtractor.text(of: url)
                 let chunks = DocExtractor.chunks(text, limit: options.maxChunks + 1)
@@ -445,12 +560,28 @@ public final class Indexer {
                 prepared.payload = .doc(chunks: Array(chunks[read]), read: read, total: chunks.count,
                                         characters: text.count)
             case .audio:
+                let cloudRead = materialize(batch[0], cloud: cloud)
+                if let failure = cloudRead.failure {
+                    prepared.outcomes[0] = failure
+                    prepared.payload = .nothing
+                    return prepared
+                }
+                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                startReading(batch[0].path)
                 let (window, hop) = (options.audioWindow, options.audioHop)
                 let (pieces, duration) = try runBlocking {
                     try await AudioExtractor.windows(of: url, window: window, hop: hop, to: folder)
                 }
                 prepared.payload = .audio(pieces: pieces, duration: duration)
             case .video:
+                let cloudRead = materialize(batch[0], cloud: cloud)
+                if let failure = cloudRead.failure {
+                    prepared.outcomes[0] = failure
+                    prepared.payload = .nothing
+                    return prepared
+                }
+                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                startReading(batch[0].path)
                 let (interval, window, hop) = (options.frameInterval, options.audioWindow, options.audioHop)
                 let (frames, duration, hasAudio) = try runBlocking {
                     try await VideoExtractor.keyframes(of: url, every: interval, maxPixel: 1024, to: folder)

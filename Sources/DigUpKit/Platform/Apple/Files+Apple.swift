@@ -67,6 +67,34 @@ extension Rules {
 }
 
 enum FileSystem {
+    /// Downloading cloud placeholders to read them is a Mac feature (`fetchCloud`): iCloud Drive and File Providers
+    /// go through `startDownloadingUbiquitousItem` here. Elsewhere it's off (the crawl skips them as before).
+    static let canFetchCloud = true
+
+    /// Asks the file's cloud provider for its contents and waits up to `timeout` until they're here. A file that's
+    /// already local returns at once. Placeholder or not is the dataless flag alone (the same test the crawl uses:
+    /// asking a provider for a status is a round trip per file). False: it didn't come, or its provider wouldn't.
+    static func download(_ path: String, timeout: TimeInterval) -> Bool {
+        if info(of: path)?.dataless != true { return true }
+        do {
+            try FileManager.default.startDownloadingUbiquitousItem(at: URL(fileURLWithPath: path))
+        } catch {
+            return false
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.5)
+            if info(of: path)?.dataless != true { return true }
+        }
+        return info(of: path)?.dataless != true
+    }
+
+    /// Makes a file that was downloaded to be read a placeholder again, as "Optimize Mac Storage" would have. False
+    /// when its provider declined; the file then stays local, as it was before `fetchCloud` read it.
+    static func evict(_ path: String) -> Bool {
+        (try? FileManager.default.evictUbiquitousItem(at: URL(fileURLWithPath: path))) != nil
+    }
+
     /// What the crawl asks of each URL. Not iCloud's download status: in a File Provider folder (iCloud Drive, Google
     /// Drive, OneDrive…) that's a round trip to the provider for every entry, about 1.2 ms against 0.02 ms without, which
     /// made a sync over a few hundred thousand entries take ten minutes. A file that isn't downloaded is `dataless`

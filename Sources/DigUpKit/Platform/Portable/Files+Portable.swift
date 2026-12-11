@@ -64,6 +64,13 @@ enum FileSystem {
         url.hasDirectoryPath && packageExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// `fetchCloud` is a Mac feature for now: providers elsewhere (OneDrive's placeholders) need their own download
+    /// and eviction calls, which this port hasn't got. The crawl keeps skipping placeholders here.
+    static let canFetchCloud = false
+
+    static func download(_ path: String, timeout: TimeInterval) -> Bool { false }
+    static func evict(_ path: String) -> Bool { false }
+
     #if os(Windows)
     /// The file's own facts, without following a link. OneDrive's Files On-Demand placeholders are `dataless` (their
     /// attributes say the contents would be downloaded on read, or on open), and they're never opened here.
