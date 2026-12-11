@@ -8,6 +8,20 @@ public struct Candidate: Sendable {
     public let mtime: Double
     public let inode: UInt64
     public let device: UInt64
+    /// It was a cloud placeholder (`IndexOptions.fetchCloud`): reading it needs a download first, and its local copy
+    /// goes again afterwards. Estimates never open such a file.
+    public let dataless: Bool
+
+    public init(path: String, kind: FileKind, size: Int64, mtime: Double, inode: UInt64, device: UInt64,
+                dataless: Bool = false) {
+        self.path = path
+        self.kind = kind
+        self.size = size
+        self.mtime = mtime
+        self.inode = inode
+        self.device = device
+        self.dataless = dataless
+    }
 }
 
 public struct CrawlReport: Sendable {
@@ -18,6 +32,9 @@ public struct CrawlReport: Sendable {
     /// What each chosen folder left out, by reason (the same counts as `skipped`, split by folder), so the apps can
     /// say why a folder shows fewer files than it holds.
     public var leftOut: [String: [String: Int]] = [:]
+    /// Files only in the cloud (dataless placeholders of types DigUp reads), by chosen folder, whether or not
+    /// `fetchCloud` takes them in: the apps say how many there are either way.
+    public var cloudOnly: [String: Int] = [:]
 }
 
 /// Entries checked during a folder walk, including files that may later be skipped.
@@ -44,6 +61,13 @@ public enum Crawler {
 
     public static func crawl(_ roots: [URL], options: IndexOptions,
                              progress: ((CrawlProgress) -> Void)? = nil) -> CrawlReport {
+        crawl(roots, options: options, progress: progress, info: { FileSystem.info(of: $0) })
+    }
+
+    /// `info`: the file's facts, as the file system reports them (tests bring their own: a placeholder can't be made
+    /// outside a cloud provider).
+    static func crawl(_ roots: [URL], options: IndexOptions, progress: ((CrawlProgress) -> Void)?,
+                      info: (String) -> FileInfo?) -> CrawlReport {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let keys = FileSystem.crawlKeys
@@ -123,20 +147,32 @@ public enum Crawler {
                 case .skip(let reason):
                     leftOut(reason, under: root.path)
                 case .index(let kind):
-                    guard let info = FileSystem.info(of: url.path), info.isRegular else {
+                    guard let facts = info(url.path), facts.isRegular else {
                         leftOut("link or special file", under: root.path)
                         return
                     }
                     // Reading a dataless placeholder (iCloud "Optimize Mac Storage", File Providers) downloads it.
-                    if info.dataless {
-                        leftOut("in the cloud, not downloaded", under: root.path)
-                        return
+                    // With `fetchCloud` the crawl takes them in anyway (each is downloaded to be read, then a
+                    // placeholder again), but never for the code index. Counted either way, so the apps can say how
+                    // many a folder has only in the cloud.
+                    var cloud = false
+                    if facts.dataless {
+                        if !options.code { report.cloudOnly[root.path, default: 0] += 1 }
+                        guard options.fetchCloud, FileSystem.canFetchCloud, !options.code else {
+                            leftOut("in the cloud, not downloaded", under: root.path)
+                            return
+                        }
+                        guard facts.size <= options.maxCloudBytes else {
+                            leftOut("in the cloud, over the size limit", under: root.path)
+                            return
+                        }
+                        cloud = true
                     }
                     if options.code {
                         // Too big to be written by hand; a notebook's file holds its outputs too.
                         let limit = url.pathExtension.lowercased() == "ipynb" ? options.maxNotebookBytes
                             : options.maxCodeBytes
-                        if info.size > limit {
+                        if facts.size > limit {
                             leftOut("too big to be written by hand", under: root.path)
                             return
                         }
@@ -147,8 +183,8 @@ public enum Crawler {
                     }
                     guard foundRoot[url.path] == nil else { return }
                     foundRoot[url.path] = root.path
-                    found.append(Candidate(path: url.path, kind: kind, size: info.size, mtime: info.mtime,
-                                           inode: info.inode, device: info.device))
+                    found.append(Candidate(path: url.path, kind: kind, size: facts.size, mtime: facts.mtime,
+                                           inode: facts.inode, device: facts.device, dataless: cloud))
                 }
             }
 

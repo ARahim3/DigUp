@@ -40,6 +40,8 @@ let usage = """
       --kind K,K           screenshot, image, pdf, doc, audio, video
       --include-code       also index loose source code and data files as documents (outside code projects)
       --include-datasets   don't skip folders that look like datasets
+      --fetch-cloud        also read files that are only in the cloud (each is downloaded to be read, then a
+                           placeholder again; Mac, up to 2 GB a file)
       --exclude DIR        don't index this folder (repeatable)
       --exclude-ext EXT    don't index files with this extension (repeatable, or comma-separated: "heic,txt")
       --reindex            drop vectors and embed everything again (after changing settings or model)
@@ -107,6 +109,7 @@ struct Arguments {
         options.code = code
         options.includeCode = flags.contains("--include-code")
         options.includeDatasets = flags.contains("--include-datasets")
+        options.fetchCloud = flags.contains("--fetch-cloud")
         options.excludedFolders = (lists["--exclude"] ?? []).map { Self.folderURL($0).path }
         options.excludedExtensions = IndexOptions.extensions((lists["--exclude-ext"] ?? []).joined(separator: ","))
         if let tokens = values["--shot-tokens"].flatMap(Int.init) { options.screenshotBudget = tokens }
@@ -312,7 +315,8 @@ func index(_ args: Arguments) throws {
     let folders = try args.folders()
     let sync = try indexer.sync(folders)
     print("index: \(tilde(store.file.path))")
-    print("sync: \(sync.added) new · \(sync.changed) changed · \(sync.moved) moved · \(sync.removed) removed · \(sync.unchanged) unchanged")
+    print("sync: \(sync.added) new · \(sync.changed) changed · \(sync.moved) moved · \(sync.removed) removed · \(sync.unchanged) unchanged"
+          + (sync.retried > 0 ? " · \(sync.retried) cloud retried" : ""))
     if !sync.crawl.skipped.isEmpty { print("skipped: " + skippedLine(sync.crawl.skipped)) }
     for (folder, count) in sync.crawl.datasets { print("looks like a dataset (skipped): \(tilde(folder)) (\(number(count)) files)") }
 
@@ -423,6 +427,8 @@ func indexService(_ args: Arguments) throws -> Int32 {
         let store = try IndexStore(directory: args.indexFolder, file: file)
         let indexer = try Indexer(store: store, options: options, makeEmbedder: { try model.embedder() })
         indexer.costsFolder = args.indexFolder   // what indexing costs here, for later estimates
+        // Downloads and evictions change the file system, but not what's indexed: the app ignores those paths.
+        indexer.onCloud = { path, state in emit(["event": "cloud", "path": path, "state": state, "code": options.code]) }
         // A new app version may bring a new model: the index starts over by itself (keyword search on names goes on).
         indexer.embedderSource = embedderSource()
         indexer.resetOnModelChange = { indexed, now in
@@ -435,6 +441,7 @@ func indexService(_ args: Arguments) throws -> Int32 {
     }
     var codeOptions = args.options
     codeOptions.code = true
+    codeOptions.fetchCloud = false   // code search never downloads placeholders
     codeOptions.excludedFolders = (args.lists["--code-exclude"] ?? []).map { Arguments.folderURL($0).path }
     let codeRoots = (args.lists["--code-root"] ?? []).map(Arguments.folderURL)
     // A file whose reading runs away ends this helper, noted for the next one (`Watchdog`).

@@ -48,6 +48,12 @@ public struct IndexOptions: Sendable {
     public var maxNotebookBytes = 20 << 20
     public var includeCode = false
     public var includeDatasets = false
+    /// Files whose contents are only in the cloud (iCloud Drive, File Provider placeholders): each one is downloaded
+    /// to be read, then made a placeholder again (`Files+Apple`), so the disk ends up as full as it was. Off by
+    /// default; never for the code index.
+    public var fetchCloud = false
+    /// A cloud placeholder bigger than this isn't downloaded to index (`fetchCloud`).
+    public var maxCloudBytes: Int64 = 2 << 30
     public var minImageSide = 256
     /// Long files are read a step at a time: the first step in the first pass (every file gets searchable sooner), the
     /// rest after everything else (`Indexer.finishLongFiles`). PDFs up to `bigPDFPages` are read whole at once.

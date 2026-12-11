@@ -93,7 +93,8 @@ final class OnboardingState {
         let others = chosen.filter { root in
             !candidates.contains { $0.path == root.path || $0.path == FolderSelection.parent(root.path) }
         }
-        folders = FolderChoices(rows: candidates + others, selection: selection, types: settings.excludedTypes)
+        folders = FolderChoices(rows: candidates + others, selection: selection, types: settings.excludedTypes,
+                                fetchCloud: settings.fetchCloud)
         let codeCandidates = CodeFolders.candidates(searched: [])
         codeFolders = FolderChoices(rows: codeCandidates,
                                     selection: FolderSelection(chosen: settings.codeRoots.isEmpty

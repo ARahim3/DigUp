@@ -20,6 +20,8 @@ final class FolderChoices {
     private(set) var note: String?
     /// Folders for code search: their estimates are what code search reads there, with the room its index takes.
     let code: Bool
+    /// The estimates take files only in the cloud in too (`AppSettings.fetchCloud`).
+    let fetchCloud: Bool
     @ObservationIgnored private let initial: FolderSelection
     /// Each row's latest estimate run: an answer from an earlier one (before what's skipped changed) is dropped.
     @ObservationIgnored private var runs: [String: Int] = [:]
@@ -28,11 +30,12 @@ final class FolderChoices {
     /// big folder can keep one walking for minutes.
     @ObservationIgnored private var helpers: [Process] = []
 
-    init(rows: [URL], selection: FolderSelection, types: [String], code: Bool = false) {
+    init(rows: [URL], selection: FolderSelection, types: [String], code: Bool = false, fetchCloud: Bool = false) {
         self.rows = rows
         self.selection = selection
         self.types = types
         self.code = code
+        self.fetchCloud = fetchCloud
         initial = selection
         // A folder with some of its subfolders chosen or skipped starts open, so it shows which.
         expanded = Set(rows.map(\.path).filter { row in
@@ -219,7 +222,7 @@ final class FolderChoices {
         }
         helpers.removeAll { !$0.isRunning }
         let helper = Estimates.run(folders, excluded: left.map(AppSettings.folderURL), types: types,
-                                   code: code) { [weak self] estimate in
+                                   code: code, fetchCloud: fetchCloud) { [weak self] estimate in
             guard let self, runs[estimate.folder] == run else { return }
             estimates[estimate.folder] = estimate
         }

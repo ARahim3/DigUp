@@ -35,12 +35,14 @@ enum Estimates {
     /// when nothing wants its answers any more (it ends by itself when the app does).
     @discardableResult
     static func run(_ folders: [URL], excluded: [URL] = [], types: [String] = [], code: Bool = false,
+                    fetchCloud: Bool = false,
                     update: @escaping @MainActor @Sendable (FolderEstimate) -> Void) -> Process? {
         let process = Process()
         process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/digup")
         var arguments = ["estimate", "--json"]
         if let indexDirectory { arguments += ["--index", indexDirectory.path] }
         if code { arguments.append("--code") }
+        if fetchCloud { arguments.append("--fetch-cloud") }
         for folder in excluded { arguments += ["--exclude", folder.path] }
         if !types.isEmpty { arguments += ["--exclude-ext", types.joined(separator: ",")] }
         process.arguments = arguments + folders.map(\.path)

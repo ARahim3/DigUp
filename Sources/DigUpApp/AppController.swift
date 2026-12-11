@@ -193,6 +193,15 @@ final class AppController {
         power.setIndexOnBattery(on)
     }
 
+    /// Read files only in the cloud too: each is downloaded to be read, then a placeholder again. Off: a sync lets
+    /// go of the ones already read that way.
+    func setFetchCloud(_ on: Bool) {
+        guard on != model.settings.fetchCloud else { return }
+        AppSettings.save(fetchCloud: on)
+        model.settings.fetchCloud = on
+        engine.setFetchCloud(on)
+    }
+
     /// "Index only at set hours": on or off, and the hours (kept while it's off).
     func setIndexHours(on: Bool, hours: IndexHours) {
         AppSettings.save(indexHoursOn: on, hours: hours)
