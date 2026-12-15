@@ -66,6 +66,15 @@ extension Rules {
     }
 }
 
+extension URL {
+    /// Automatic result previews may read local files only. Check at display time because
+    /// a file can be evicted after indexing, or downloaded by the user since then.
+    package var canPreviewLocally: Bool {
+        guard isFileURL, let info = FileSystem.info(of: path) else { return false }
+        return info.isRegular && !info.dataless
+    }
+}
+
 enum FileSystem {
     /// Downloading cloud placeholders to read them is a Mac feature.
     static let canFetchCloud = true

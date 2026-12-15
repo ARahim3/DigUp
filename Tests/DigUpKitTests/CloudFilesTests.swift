@@ -97,6 +97,8 @@ import Testing
         #expect(!FileSystem.download(link, timeout: 1))
         try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
         #expect(!FileSystem.download(link, timeout: 1))
+        #expect(!URL(fileURLWithPath: link).canPreviewLocally)
+        #expect(URL(fileURLWithPath: path).canPreviewLocally)
         #expect(FileSystem.download(path, timeout: 1))
     }
 
@@ -107,13 +109,17 @@ import Testing
         let path = try #require(ProcessInfo.processInfo.environment["DIGUP_TEST_PLACEHOLDER"])
         let original = try #require(FileSystem.info(of: path))
         try #require(original.isRegular && original.dataless)
+        let url = URL(fileURLWithPath: path)
+        #expect(!url.canPreviewLocally)
         let reader = CloudReader()
         guard case .local(ours: true) = reader.materialize(path, size: original.size) else {
             Issue.record("could not download the test placeholder")
             return
         }
+        #expect(url.canPreviewLocally)
         reader.evict(path)
         reader.finishPass()
+        #expect(!url.canPreviewLocally)
         try #require(FileSystem.info(of: path)?.dataless == true)
         Thread.sleep(forTimeInterval: 10)
         #expect(FileSystem.info(of: path)?.dataless == true)
