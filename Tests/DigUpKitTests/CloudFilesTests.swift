@@ -95,6 +95,7 @@ import Testing
         var failing = false
         var downloaded: [String] = []
         var evicted: [String] = []
+        var busyAttempts = 0
 
         init(dataless: Set<String>) {
             self.dataless = dataless
@@ -111,9 +112,40 @@ import Testing
 
         func evict(_ path: String) -> Bool {
             evicted.append(path)
+            if evicted.count <= busyAttempts { return false }
             dataless.insert(path)
             return true
         }
+    }
+
+    @Test func busyFileIsRetriedUntilEvicted() throws {
+        let path = try file("busy.pdf")
+        let access = FakeCloudAccess(dataless: [path])
+        access.busyAttempts = 2
+        let reader = CloudReader()
+        reader.access = access
+        var events: [String] = []
+        reader.report = { _, state in events.append(state) }
+        _ = reader.materialize(path, size: 1)
+        reader.evict(path)
+        reader.retryEvictions()
+        reader.finishPass()
+        #expect(access.evicted.count == 3)
+        #expect(access.isDataless(path))
+        #expect(events == ["downloaded", "evict deferred", "evicted"])
+    }
+
+    @Test func changedFileIsLeftLocalOnRetry() throws {
+        let path = try file("edited.pdf")
+        let access = FakeCloudAccess(dataless: [path])
+        access.busyAttempts = 1
+        let reader = CloudReader()
+        reader.access = access
+        _ = reader.materialize(path, size: 1)
+        reader.evict(path)
+        _ = try file("edited.pdf", bytes: 20)
+        reader.retryEvictions()
+        #expect(access.evicted == [path])
     }
 
     @Test func aPlaceholderIsDownloadedOnceAndEvictedAfterReading() {

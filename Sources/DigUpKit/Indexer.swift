@@ -46,6 +46,21 @@ final class CloudReader: @unchecked Sendable {
     private let lock = NSLock()
     private var failedAt: Date?
 
+    // Only the serial preparation queue touches these, or process() after draining its lookahead.
+    private struct Download {
+        let path: String
+        let info: FileInfo
+
+        var unchanged: Bool {
+            guard let now = FileSystem.info(of: path) else { return false }
+            return now.isRegular && now.device == info.device && now.inode == info.inode
+                && now.size == info.size && now.mtime == info.mtime
+        }
+    }
+    private var held: Download?
+    private var deferred: [String: Download] = [:]
+    private var lastRetry = Date.distantPast
+
     init(cooldown: TimeInterval = 300) {
         self.cooldown = cooldown
     }
@@ -73,9 +88,52 @@ final class CloudReader: @unchecked Sendable {
         return .local(ours: true)
     }
 
-    /// Makes a file this reader downloaded a placeholder again. False from the provider: it stays local.
     func evict(_ path: String) {
-        if access.evict(path) { report?(path, "evicted") }
+        if access.evict(path) {
+            report?(path, "evicted")
+        } else if let info = FileSystem.info(of: path) {
+            deferred[path] = Download(path: path, info: info)
+            report?(path, "evict deferred")
+        } else {
+            report?(path, "evict failed")
+        }
+    }
+
+    func finishRead(_ path: String, keepForSteps: Bool) {
+        guard keepForSteps, let info = FileSystem.info(of: path) else { return evict(path) }
+        held = Download(path: path, info: info)
+    }
+
+    func releaseHeld(unless next: String? = nil) {
+        guard let file = held, file.path != next else { return }
+        held = nil
+        if file.unchanged && !access.isDataless(file.path) { evict(file.path) }
+    }
+
+    func retryEvictions(force: Bool = false) {
+        // Avoid hammering a busy provider for every job in a large folder.
+        guard !deferred.isEmpty, force || Date().timeIntervalSince(lastRetry) >= 1 else { return }
+        lastRetry = Date()
+        for (path, file) in deferred {
+            if !file.unchanged || access.isDataless(path) {
+                deferred[path] = nil
+            } else if access.evict(path) {
+                deferred[path] = nil
+                report?(path, "evicted")
+            }
+        }
+    }
+
+    func finishPass() {
+        releaseHeld()
+        // Give other readers time to close, even for a single-file pass. Never carry ownership
+        // into another pass where the user may have explicitly requested a local copy.
+        for delay in [0.25, 1.0, 2.0] where !deferred.isEmpty {
+            Thread.sleep(forTimeInterval: delay)
+            retryEvictions(force: true)
+        }
+        for path in deferred.keys { report?(path, "evict failed") }
+        deferred.removeAll()
     }
 }
 
@@ -307,6 +365,7 @@ public final class Indexer {
         defer {
             // A job prepared for a run that stopped early: throw its files away.
             if let ahead { try? FileManager.default.removeItem(at: ahead.wait().folder) }
+            cloud.finishPass()
             if let costsFolder, !measured.tallies.isEmpty {
                 MeasuredCosts.merge(measured, into: costsFolder)
                 measured = MeasuredCosts()
@@ -493,6 +552,8 @@ public final class Indexer {
 
     static func prepare(_ job: Job, options: IndexOptions, into folder: URL, cloud: CloudReader? = nil) -> Prepared {
         let batch = job.files
+        cloud?.releaseHeld(unless: job.step == nil ? nil : batch[0].path)
+        defer { cloud?.retryEvictions() }
         var prepared = Prepared(batch: batch, step: job.step, folder: folder)
         let url = URL(fileURLWithPath: batch[0].path)
         startReading(batch[0].path)   // a download that doesn't come counts too
@@ -534,7 +595,9 @@ public final class Indexer {
                     prepared.payload = .nothing
                     return prepared
                 }
-                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                defer {
+                    if cloudRead.ours { cloud?.finishRead(batch[0].path, keepForSteps: job.step != nil) }
+                }
                 startReading(batch[0].path)
                 // Long PDFs (books) get their first pages now and the rest after everything else.
                 var wanted = 0..<0
@@ -551,7 +614,9 @@ public final class Indexer {
                     prepared.payload = .nothing
                     return prepared
                 }
-                defer { if cloudRead.ours { cloud?.evict(batch[0].path) } }
+                defer {
+                    if cloudRead.ours { cloud?.finishRead(batch[0].path, keepForSteps: job.step != nil) }
+                }
                 startReading(batch[0].path)
                 // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
                 let text = try DocExtractor.text(of: url)
