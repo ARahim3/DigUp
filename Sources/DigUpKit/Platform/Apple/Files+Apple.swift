@@ -67,26 +67,33 @@ extension Rules {
 }
 
 enum FileSystem {
-    /// Downloading cloud placeholders to read them is a Mac feature (`fetchCloud`): iCloud Drive and File Providers
-    /// go through `startDownloadingUbiquitousItem` here. Elsewhere it's off (the crawl skips them as before).
+    /// Downloading cloud placeholders to read them is a Mac feature.
     static let canFetchCloud = true
 
-    /// Asks the file's cloud provider for its contents and waits up to `timeout` until they're here. A file that's
-    /// already local returns at once. Placeholder or not is the dataless flag alone (the same test the crawl uses:
-    /// asking a provider for a status is a round trip per file). False: it didn't come, or its provider wouldn't.
+    /// Ask File Provider for the contents through an ordinary read. An explicit
+    /// startDownloadingUbiquitousItem request can outlive a successful eviction on iCloud
+    /// and bring the file back seconds later, even with no other readers.
     static func download(_ path: String, timeout: TimeInterval) -> Bool {
-        if info(of: path)?.dataless != true { return true }
-        do {
-            try FileManager.default.startDownloadingUbiquitousItem(at: URL(fileURLWithPath: path))
-        } catch {
+        guard let original = info(of: path), original.isRegular else { return false }
+        guard original.dataless else { return true }
+
+        // Opening a placeholder can itself block. Wait for the descriptor to close before
+        // returning so it can't hold the file open when the extractor finishes.
+        let request = DispatchWorkItem {
+            let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var byte: UInt8 = 0
+            _ = Darwin.read(fd, &byte, 1)
+        }
+        DispatchQueue.global(qos: .utility).async(execute: request)
+        guard request.wait(timeout: .now() + timeout) == .success else {
+            request.cancel()
             return false
         }
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.5)
-            if info(of: path)?.dataless != true { return true }
-        }
-        return info(of: path)?.dataless != true
+        guard let current = info(of: path) else { return false }
+        return current.isRegular && !current.dataless && current.device == original.device
+            && current.inode == original.inode
     }
 
     /// Makes a file that was downloaded to be read a placeholder again, as "Optimize Mac Storage" would have. False

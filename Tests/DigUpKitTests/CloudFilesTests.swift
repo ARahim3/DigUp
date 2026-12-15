@@ -90,6 +90,36 @@ import Testing
 
     // MARK: Reading
 
+    #if os(macOS)
+    @Test func downloadRejectsMissingFilesAndLinks() throws {
+        let path = try file("local.txt")
+        let link = root.appendingPathComponent("link.txt").path
+        #expect(!FileSystem.download(link, timeout: 1))
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: path)
+        #expect(!FileSystem.download(link, timeout: 1))
+        #expect(FileSystem.download(path, timeout: 1))
+    }
+
+    /// Opt in with DIGUP_TEST_PLACEHOLDER pointing to a disposable, already uploaded,
+    /// cloud-only file. A fake provider can't reproduce iCloud re-downloading it later.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DIGUP_TEST_PLACEHOLDER"] != nil))
+    func evictionSticksAfterAnOnDemandRead() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["DIGUP_TEST_PLACEHOLDER"])
+        let original = try #require(FileSystem.info(of: path))
+        try #require(original.isRegular && original.dataless)
+        let reader = CloudReader()
+        guard case .local(ours: true) = reader.materialize(path, size: original.size) else {
+            Issue.record("could not download the test placeholder")
+            return
+        }
+        reader.evict(path)
+        reader.finishPass()
+        try #require(FileSystem.info(of: path)?.dataless == true)
+        Thread.sleep(forTimeInterval: 10)
+        #expect(FileSystem.info(of: path)?.dataless == true)
+    }
+    #endif
+
     final class FakeCloudAccess: CloudFileAccess, @unchecked Sendable {
         var dataless: Set<String>
         var failing = false
