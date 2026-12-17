@@ -88,16 +88,39 @@ enum FileSystem {
 
         // Opening a placeholder can itself block. Wait for the descriptor to close before
         // returning so it can't hold the file open when the extractor finishes.
-        let request = DispatchWorkItem {
+        return readPlaceholder(path, original: original, timeout: timeout, removeDownload: evict) {
             let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             guard fd >= 0 else { return }
             defer { Darwin.close(fd) }
             var byte: UInt8 = 0
             _ = Darwin.read(fd, &byte, 1)
         }
-        DispatchQueue.global(qos: .utility).async(execute: request)
+    }
+
+    static func readPlaceholder(_ path: String, original: FileInfo, timeout: TimeInterval,
+                                queue: DispatchQueue = .global(qos: .utility),
+                                removeDownload: @escaping @Sendable (String) -> Bool,
+                                read: @escaping @Sendable () -> Void) -> Bool {
+        let finished = DispatchSemaphore(value: 0)
+        let request = DispatchWorkItem {
+            read()
+            finished.signal()
+        }
+        queue.async(execute: request)
         guard request.wait(timeout: .now() + timeout) == .success else {
+            // Cancellation only prevents queued work. A blocked open/read can still
+            // materialize the file. Wait for close before retrying a busy provider.
             request.cancel()
+            request.notify(queue: queue) {
+                guard finished.wait(timeout: .now()) == .success else { return }
+                for delay in [0, 0.25, 1, 2] {
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    guard let current = info(of: path), current.isRegular, !current.dataless,
+                          current.device == original.device, current.inode == original.inode,
+                          current.size == original.size, current.mtime == original.mtime else { return }
+                    if removeDownload(path) { return }
+                }
+            }
             return false
         }
         guard let current = info(of: path) else { return false }

@@ -91,6 +91,27 @@ import Testing
     // MARK: Reading
 
     #if os(macOS)
+    @Test func timedOutReadCleansUpAfterCloseAndRetriesBusyFile() throws {
+        let path = try file("late.pdf")
+        let original = try #require(FileSystem.info(of: path))
+        let close = DispatchSemaphore(value: 0)
+        let busy = DispatchSemaphore(value: 0)
+        busy.signal()
+        let removed = DispatchSemaphore(value: 0)
+        let ok = FileSystem.readPlaceholder(path, original: original, timeout: 1,
+                                            queue: DispatchQueue(label: "test.blockedRead"), removeDownload: { _ in
+            if busy.wait(timeout: .now()) == .success { return false }
+            removed.signal()
+            return true
+        }) {
+            _ = close.wait(timeout: .now() + 10)
+        }
+        #expect(!ok)
+        #expect(removed.wait(timeout: .now()) == .timedOut)
+        close.signal()
+        #expect(removed.wait(timeout: .now() + 3) == .success)
+    }
+
     @Test func downloadRejectsMissingFilesAndLinks() throws {
         let path = try file("local.txt")
         let link = root.appendingPathComponent("link.txt").path
