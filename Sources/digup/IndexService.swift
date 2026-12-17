@@ -231,10 +231,11 @@ final class IndexService: @unchecked Sendable {
                 "code": part.code,
                 "new": newFiles.count,   // about to be indexed, whatever the power source
                 "added": summary.added, "changed": summary.changed, "moved": summary.moved,
-                "removed": summary.removed, "unchanged": summary.unchanged,
+                "removed": summary.removed, "unchanged": summary.unchanged, "retried": summary.retried,
                 "ms": Int(Date().timeIntervalSince(started) * 1000),
                 "started": started.timeIntervalSince1970,   // the app checks its sync request came before this
                 "left_out": summary.crawl.leftOut,          // chosen folder → reason → files, for the Folders tab
+                "cloud_only": summary.crawl.cloudOnly,      // chosen folder → files only in the cloud, either way
             ])
         } catch {
             emit(["event": "error", "message": "sync failed: \(error)", "code": part.code])

@@ -76,7 +76,8 @@ public enum Estimator {
             case .image: estimate.seconds += costs.image
             case .screenshot: estimate.seconds += costs.screenshot
             case .pdf:
-                let total = pages(of: file.path)
+                // A cloud placeholder is never opened here (that would download it): its size is all there is.
+                let total = file.dataless ? pagesEstimate(file.size) : pages(of: file.path)
                 let all = min(total, options.maxPages)
                 let first = total > options.bigPDFPages ? min(options.pdfStep, all) : all
                 estimate.pdfPagesTotal += total
@@ -96,11 +97,11 @@ public enum Estimator {
                     estimate.laterSeconds += Double(all - first) * costs.docChunk
                 }
             case .audio:
-                let seconds = duration(of: file.path)
+                let seconds = file.dataless ? audioSecondsEstimate(file.size) : duration(of: file.path)
                 estimate.audioSeconds += seconds
                 estimate.seconds += seconds * costs.audioSecond
             case .video:
-                let seconds = duration(of: file.path)
+                let seconds = file.dataless ? videoSecondsEstimate(file.size) : duration(of: file.path)
                 estimate.videoSeconds += seconds
                 estimate.seconds += seconds * costs.videoSecond
             case .code:
@@ -116,6 +117,13 @@ public enum Estimator {
         }
         return estimate
     }
+
+    /// What a page costs in bytes, between a text page and a scan. Only placeholders are estimated this way: opening
+    /// one to count its pages or read its duration would download it.
+    private static func pagesEstimate(_ bytes: Int64) -> Int { max(1, Int(bytes / 50_000)) }
+    /// 128 kbps audio, 1 Mbps video: what the bytes come to in seconds.
+    private static func audioSecondsEstimate(_ bytes: Int64) -> Double { Double(bytes) / 16_000 }
+    private static func videoSecondsEstimate(_ bytes: Int64) -> Double { Double(bytes) / 125_000 }
 
     /// Estimates for each subfolder one level down, and for the files right in `folder` (under its own path), from
     /// the same look at each file: the folder lists show where a big first pass comes from.

@@ -66,7 +66,74 @@ extension Rules {
     }
 }
 
+extension URL {
+    /// Automatic result previews may read local files only. Check at display time because
+    /// a file can be evicted after indexing, or downloaded by the user since then.
+    package var canPreviewLocally: Bool {
+        guard isFileURL, let info = FileSystem.info(of: path) else { return false }
+        return info.isRegular && !info.dataless
+    }
+}
+
 enum FileSystem {
+    /// Downloading cloud placeholders to read them is a Mac feature.
+    static let canFetchCloud = true
+
+    /// Ask File Provider for the contents through an ordinary read. An explicit
+    /// startDownloadingUbiquitousItem request can outlive a successful eviction on iCloud
+    /// and bring the file back seconds later, even with no other readers.
+    static func download(_ path: String, timeout: TimeInterval) -> Bool {
+        guard let original = info(of: path), original.isRegular else { return false }
+        guard original.dataless else { return true }
+
+        // Opening a placeholder can itself block. Wait for the descriptor to close before
+        // returning so it can't hold the file open when the extractor finishes.
+        return readPlaceholder(path, original: original, timeout: timeout, removeDownload: evict) {
+            let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var byte: UInt8 = 0
+            _ = Darwin.read(fd, &byte, 1)
+        }
+    }
+
+    static func readPlaceholder(_ path: String, original: FileInfo, timeout: TimeInterval,
+                                queue: DispatchQueue = .global(qos: .utility),
+                                removeDownload: @escaping @Sendable (String) -> Bool,
+                                read: @escaping @Sendable () -> Void) -> Bool {
+        let finished = DispatchSemaphore(value: 0)
+        let request = DispatchWorkItem {
+            read()
+            finished.signal()
+        }
+        queue.async(execute: request)
+        guard request.wait(timeout: .now() + timeout) == .success else {
+            // Cancellation only prevents queued work. A blocked open/read can still
+            // materialize the file. Wait for close before retrying a busy provider.
+            request.cancel()
+            request.notify(queue: queue) {
+                guard finished.wait(timeout: .now()) == .success else { return }
+                for delay in [0, 0.25, 1, 2] {
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    guard let current = info(of: path), current.isRegular, !current.dataless,
+                          current.device == original.device, current.inode == original.inode,
+                          current.size == original.size, current.mtime == original.mtime else { return }
+                    if removeDownload(path) { return }
+                }
+            }
+            return false
+        }
+        guard let current = info(of: path) else { return false }
+        return current.isRegular && !current.dataless && current.device == original.device
+            && current.inode == original.inode
+    }
+
+    /// Makes a file that was downloaded to be read a placeholder again, as "Optimize Mac Storage" would have. False
+    /// when its provider declined; the file then stays local, as it was before `fetchCloud` read it.
+    static func evict(_ path: String) -> Bool {
+        (try? FileManager.default.evictUbiquitousItem(at: URL(fileURLWithPath: path))) != nil
+    }
+
     /// What the crawl asks of each URL. Not iCloud's download status: in a File Provider folder (iCloud Drive, Google
     /// Drive, OneDrive…) that's a round trip to the provider for every entry, about 1.2 ms against 0.02 ms without, which
     /// made a sync over a few hundred thousand entries take ten minutes. A file that isn't downloaded is `dataless`

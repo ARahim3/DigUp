@@ -1,4 +1,5 @@
 import AppKit
+import DigUpKit
 import QuickLookThumbnailing
 
 /// Result thumbnails from Quick Look (the system caches them across apps). Rows ask only when SwiftUI creates them,
@@ -16,6 +17,7 @@ final class Thumbnails {
 
     func load(_ url: URL, side: CGFloat, scale: CGFloat) async -> NSImage? {
         if let image = cached(url, side: side) { return image }
+        guard url.canPreviewLocally else { return nil }
         inFlight += 1
         defer {
             inFlight -= 1

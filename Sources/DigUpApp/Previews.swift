@@ -23,6 +23,7 @@ final class Previews {
 
     func load(_ row: ResultRow, side: CGFloat, scale: CGFloat) async -> NSImage? {
         if let image = cached(row, side: side) { return image }
+        guard row.url.canPreviewLocally else { return nil }
         var picture: CGImage?
         if row.kind == .video, let loc = row.loc {
             picture = await Self.frame(of: row.url, at: loc, pixels: side * scale)

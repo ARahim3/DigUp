@@ -273,7 +273,9 @@ private struct FolderSettings: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(summaries) { summary in
-                        FolderStatusRow(summary: summary) { removing = summary }
+                        FolderStatusRow(summary: summary, fetchCloud: state.model.settings.fetchCloud) {
+                            removing = summary
+                        }
                     }
                 } else {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity)
@@ -287,6 +289,27 @@ private struct FolderSettings: View {
                     }
                     Spacer()
                 }
+            }
+            Section {
+                Toggle(isOn: Binding(get: { state.model.settings.fetchCloud },
+                                     set: { state.app.setFetchCloud($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Index files that are only in the cloud")
+                        Text("iCloud Drive and other cloud folders keep some files off this Mac. With this on, DigUp "
+                             + "downloads each one to read it, then removes the local copy again (up to 2 GB a file). "
+                             + "Files you've downloaded yourself stay. They're searched like the rest; opening one "
+                             + "downloads it.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } footer: {
+                Text("Turning it off takes those files out of the index again. They leave the index either way "
+                     + "when they're removed from the cloud folder.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section {
                 ForEach(state.model.settings.excludedFolders, id: \.path) { folder in
@@ -463,6 +486,7 @@ private struct IndexProgress: View {
 
 private struct FolderStatusRow: View {
     let summary: Engine.RootSummary
+    let fetchCloud: Bool
     let remove: () -> Void
     @State private var showingReasons = false
 
@@ -495,6 +519,18 @@ private struct FolderStatusRow: View {
                     .truncationMode(.middle)
                 if !summary.kinds.isEmpty {
                     KindCounts(counts: summary.kinds).padding(.top, 1)
+                }
+                if summary.cloudOnly > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "icloud")
+                        Text("\(summary.cloudOnly.formatted()) "
+                             + "\(summary.cloudOnly == 1 ? "file is" : "files are") only in the cloud")
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .help(fetchCloud
+                          ? "Each is downloaded to be read, then removed from this Mac again."
+                          : "Turn on “Index files that are only in the cloud” to read them too.")
                 }
             }
             Spacer(minLength: 8)
@@ -555,6 +591,7 @@ private struct FolderStatusRow: View {
             "Photos library": "in a Photos library (its photos aren't read yet)",
             "link or special file": "links or special files",
             "in the cloud, not downloaded": "only in the cloud, not downloaded",
+            "in the cloud, over the size limit": "only in the cloud, over the 2 GB limit",
             "inside a code project": "inside code projects, where only screenshots count",
             "dataset": "in folders that look like datasets",
             "code or data file": "code or data files",
@@ -681,7 +718,7 @@ private struct CodeSettings: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(state.codeSummaries) { summary in
-                    FolderStatusRow(summary: summary) { removing = summary }
+                    FolderStatusRow(summary: summary, fetchCloud: false) { removing = summary }
                 }
             } header: {
                 Text("Code folders")

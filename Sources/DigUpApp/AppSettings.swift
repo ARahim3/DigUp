@@ -25,6 +25,9 @@ nonisolated struct AppSettings: Sendable {
     /// On (the default), the big first pass of a folder (the backfill) runs on battery too; off, it waits for a
     /// charger. New files always index right away, and Low Power Mode or a hot Mac make the backfill wait either way.
     var indexOnBattery: Bool
+    /// Read files that are only in the cloud too (`IndexOptions.fetchCloud`): each is downloaded to be read, then a
+    /// placeholder again. Off by default.
+    var fetchCloud: Bool
     /// "Index only at set hours": off by default. Outside the hours no helper runs (no crawl, no new files, no
     /// backfill); search works all day. The hours are kept while it's off.
     var indexHoursOn: Bool
@@ -71,6 +74,7 @@ nonisolated struct AppSettings: Sendable {
             modelsDirectory: defaults.string(forKey: "modelsDir").map(folderURL) ?? ModelFiles.installed,
             hotkey: defaults.string(forKey: "hotkey") ?? defaultHotkey,
             indexOnBattery: defaults.object(forKey: "indexOnBattery") == nil || defaults.bool(forKey: "indexOnBattery"),
+            fetchCloud: defaults.bool(forKey: "fetchCloud"),
             indexHoursOn: defaults.bool(forKey: "indexHoursOn"),
             indexHours: IndexHours(
                 start: defaults.object(forKey: "indexHoursFrom") == nil ? IndexHours.night.start
@@ -119,6 +123,10 @@ nonisolated struct AppSettings: Sendable {
 
     static func save(indexOnBattery: Bool) {
         defaults.set(indexOnBattery, forKey: "indexOnBattery")
+    }
+
+    static func save(fetchCloud: Bool) {
+        defaults.set(fetchCloud, forKey: "fetchCloud")
     }
 
     static func save(indexHoursOn: Bool, hours: IndexHours) {

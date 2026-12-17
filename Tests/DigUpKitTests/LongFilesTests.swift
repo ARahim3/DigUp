@@ -51,6 +51,43 @@ import Testing
         return out
     }
 
+    @Test(arguments: [false, true])
+    func cloudStepsShareOneDownloadAndReleaseItOnStop(stop: Bool) throws {
+        let pdf = try makePDF("Book.pdf", pages: 120)
+        var options = IndexOptions()
+        options.fetchCloud = true
+        let indexer = try indexer(store(), FakeEmbedder(), options: options)
+        let access = CloudFilesTests.FakeCloudAccess(dataless: [pdf.path])
+        indexer.cloud.access = access
+        _ = try indexer.sync([files])
+        #expect(try indexer.run()["partial"] == 1)
+        var steps = 0
+        try indexer.finishLongFiles(shouldStop: { stop && steps > 0 }, onStep: { _ in steps += 1 })
+        #expect(steps == (stop ? 1 : 3))
+        #expect(access.downloaded == [pdf.path, pdf.path])
+        #expect(access.evicted == access.downloaded)
+        #expect(access.isDataless(pdf.path))
+    }
+
+    @Test func cloudDocumentStepsLeaveLocalCopiesAlone() throws {
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let remote = files.appendingPathComponent("Cloud.txt")
+        let local = files.appendingPathComponent("Local.txt")
+        for url in [remote, local] {
+            try prose(characters: 150_000).write(to: url, atomically: false, encoding: .utf8)
+        }
+        var options = IndexOptions()
+        options.fetchCloud = true
+        let indexer = try indexer(store(), FakeEmbedder(), options: options)
+        let access = CloudFilesTests.FakeCloudAccess(dataless: [remote.path])
+        indexer.cloud.access = access
+        _ = try indexer.sync([files])
+        #expect(try indexer.run()["partial"] == 2)
+        #expect(try indexer.finishLongFiles()["done"] == 2)
+        #expect(access.downloaded == [remote.path, remote.path])
+        #expect(access.evicted == access.downloaded)
+    }
+
     @Test func longPDFIsReadInSteps() throws {
         let pdf = try makePDF("Field guide.pdf", pages: 120, special: [100: "quokka"])
         let store = try store()

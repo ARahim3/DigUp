@@ -129,9 +129,11 @@ Only the folders you choose:
 
 Outside the folders you pick for code search, it never reads code, and inside a code project (a folder with `.git`,
 `package.json` and the like) it reads only screenshots. It never reads keys, certificates, password files, hidden
-folders like `.ssh`, apps or caches. It skips folders that look like datasets, and never downloads files that only
-live in the cloud (iCloud on a Mac, OneDrive on Windows). You can skip more folders or file types in Settings. DigUp
-only reads your files; it never changes, moves or uploads them.
+folders like `.ssh`, apps or caches. It skips folders that look like datasets, and by default never downloads files
+that only live in the cloud (iCloud on a Mac, OneDrive on Windows). On a Mac you can turn on "Index files that are
+only in the cloud": each one is downloaded to be read, then removed from the Mac again, so search covers it without
+keeping a copy. You can skip more folders or file types in Settings. DigUp only reads your files; it never changes,
+moves or uploads them.
 
 The first pass happens once. On a Mac it takes a few minutes for a few hundred files and can take an hour for a big
 Downloads folder. On Windows and Linux, DigUp runs the model on the graphics card where that's faster and on the
