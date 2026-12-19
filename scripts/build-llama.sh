@@ -21,7 +21,7 @@ BUILD="${LLAMA_BUILD:-Vendor/llama-build}"
 OUT=Vendor/llama
 OS=$(uname -s)
 if [[ $OS == Darwin ]]; then
-  FLAVOR=metal
+  FLAVOR=metal-noomp
 elif command -v "${CUDACXX:-nvcc}" > /dev/null; then
   FLAVOR=cuda
 elif command -v glslc > /dev/null; then
@@ -68,9 +68,15 @@ if ! command -v cmake > /dev/null; then
 fi
 if [[ $OS == Darwin ]]; then
   GENERATOR=$(command -v ninja > /dev/null && echo Ninja || echo "Unix Makefiles")
+  # Older standalone Command Line Tools sometimes omit the SDK's libc++ headers from the search path.
+  sdk="$(xcrun --show-sdk-path)"
+  if ! echo '#include <array>' | xcrun clang++ -isysroot "$sdk" -x c++ -fsyntax-only - 2>/dev/null; then
+    export CPLUS_INCLUDE_PATH="$sdk/usr/include/c++/v1${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+  fi
+  # Keep the static Metal helper independent of any Homebrew OpenMP installation.
   # Only the libraries: no tools, no server, nothing downloaded at build time.
   cmake -S "$SOURCE" -B "$BUILD" -G "$GENERATOR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_MTMD=ON \
+    -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_OPENMP=OFF -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF > /dev/null
   cmake --build "$BUILD" --config Release -j "$(sysctl -n hw.ncpu)" --target llama mtmd > /dev/null

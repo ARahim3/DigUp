@@ -149,7 +149,8 @@ final class SearchPanelController {
         generation += 1
         meaningTask?.cancel()
         lookup.stop()
-        if answer?.value == nil && answer != nil { query = "" }
+        // A cancelled lookup cannot finish on reopen. Clear it so the same text can be retried.
+        if phase == .words || (answer != nil && answer?.value == nil) { query = "" }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -231,7 +232,13 @@ final class SearchPanelController {
         phase = .words
         resizeWindow()
         meaningTask = Task {
-            try? await Task.sleep(for: .milliseconds(85))
+            // Count delays from the edit so a slow keyword search doesn't add another full pause.
+            let edited = ContinuousClock.now
+            guard !Task.isCancelled, current == generation else { return }
+            let words = await engine.search(text, vector: nil, prefixLast: true, code: code)
+            guard !Task.isCancelled, current == generation else { return }
+            show(words, query: text, phase: .words)
+            try? await Task.sleep(until: edited + .milliseconds(85), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
                 lookup.start(QuickTools.variants(typed)) { [weak self] rows in
@@ -240,12 +247,11 @@ final class SearchPanelController {
                     self.refreshLocal()
                 }
             }
-            let words = await engine.search(text, vector: nil, prefixLast: true, code: code)
-            guard !Task.isCancelled, current == generation else { return }
-            show(words, query: text, phase: .words)
             // Allow quick launches to finish before starting the GPU or loading the vector matrix.
-            let delay = apps.isEmpty ? 145 : 650
-            try? await Task.sleep(for: .milliseconds(delay))
+            // Reuse the running encoder after the metadata debounce. Cold searches still wait for a pause.
+            let pause: Duration = encoder == .ready ? .milliseconds(95) : Self.typingPause
+            let delay: Duration = apps.isEmpty ? pause : .milliseconds(735)
+            try? await Task.sleep(until: edited + delay, clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             if !code && (apps.first?.settingsLink != nil || apps.contains(where: {
                 $0.name.caseInsensitiveCompare(typed) == .orderedSame
@@ -285,6 +291,9 @@ final class SearchPanelController {
             selection = rowIDs.first
         }
         self.phase = phase
+        if onFinalResults != nil {
+            log("benchmark: \(phase) \(hits.count) hits in \(ms(since: typedAt))")
+        }
         resizeWindow()
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { updateQuickLook() }
     }
@@ -593,21 +602,24 @@ final class SearchPanelController {
     /// inside it, since NSGlassEffectView resizes its contentView itself.
     private static func background(containing content: NSView) -> NSView {
         let radius: CGFloat = 18
-        let backdrop: NSView
+        #if canImport(AppKit, _version: 2600)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.cornerRadius = radius
-            backdrop = glass
-        } else {
-            let effect = NSVisualEffectView()
-            effect.material = .popover
-            effect.state = .active
-            effect.blendingMode = .behindWindow
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = radius
-            effect.layer?.masksToBounds = true
-            backdrop = effect
+            return containerView(glass, content)
         }
+        #endif
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = radius
+        effect.layer?.masksToBounds = true
+        return containerView(effect, content)
+    }
+
+    private static func containerView(_ backdrop: NSView, _ content: NSView) -> NSView {
         let container = NSView()
         for view in [backdrop, content] {
             view.frame = container.bounds

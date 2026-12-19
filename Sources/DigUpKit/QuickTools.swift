@@ -1,16 +1,17 @@
 import Foundation
 
 public enum QuickTools {
+    private static let layout = Array(zip("qwertyuiopasdfghjkl;'zxcvbnm,./", "/'קראטוןםפשדגכעיחלךף,זסבהנמצתץ."))
+    private static let toHebrew = Dictionary(uniqueKeysWithValues: layout)
+    private static let toLatin = Dictionary(uniqueKeysWithValues: layout.map { ($1, $0) })
+
     /// Keep the original spelling first. Only translate physical keys on a single layout.
     public static func variants(_ input: String) -> [String] {
         let text = input.lowercased()
-        let english = "qwertyuiopasdfghjkl;'zxcvbnm,./"
-        let hebrew = "/'קראטוןםפשדגכעיחלךף,זסבהנמצתץ."
         let hasHebrew = text.contains { ("א"..."ת").contains($0) }
         let hasLatin = text.contains { ("a"..."z").contains($0) }
         guard hasHebrew != hasLatin else { return [input] }
-        let keys = Dictionary(
-            uniqueKeysWithValues: hasHebrew ? Array(zip(hebrew, english)) : Array(zip(english, hebrew)))
+        let keys = hasHebrew ? toLatin : toHebrew
         return [input, String(text.map { keys[$0] ?? $0 })]
     }
 

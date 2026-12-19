@@ -4,10 +4,10 @@ Continue on the main branch of ronraisch/DigUp. The goal is a single keyboard la
 
 ## Build and run
 
-Use Apple silicon, macOS 14+, full Xcode 26, git and CMake or uv. Quit any running upstream copy before testing. Both builds use the same bundle identifier and default data directory. To keep tests separate, run from the repository root with a temporary profile and a small folder of disposable sample files.
+Use Apple silicon, macOS 14+, Swift 6.2 or later, git and CMake or uv. Xcode 26 is required for release icons. Development builds can use standalone Swift with the macOS 15.2 SDK and the bundled icns. Quit any running upstream copy before testing. Both builds use the same bundle identifier and default data directory. To keep tests separate, run from the repository root with a temporary profile and a small folder of disposable sample files.
 
 ```bash
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+if [ -d /Applications/Xcode.app ]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer; fi
 ./build.sh
 swift test
 demo="$(mktemp -d)"
@@ -26,11 +26,11 @@ For ordinary use run the built app without these launch arguments. A development
 - SearchPanel.swift routes calculations and conversions locally. Return copies and closes. Command-C copies. QuickTools.swift handles precedence, percent as division by 100, trig in radians, units, pace and keyboard mapping. Use decimal points, explicit operators and US gallons.
 - Launcher.swift loads a fixed Frankfurter daily EUR table on a completed currency query, at most once per 24 hours after success. The query stays local. Dated stale cache is shown on failure. General settings can disable online rates and exact Spotlight names. Settings links use macOS-specific identifiers.
 - Exact filename and folder queries use the local Spotlight index, including locations beyond DigUp folders. Up to six results, two-second timeout. Keyboard correction offers alternate spelling for apps, settings and exact names. Keep original text for semantic queries.
-- No prewarming on panel open. Keyword and metadata work starts after 85 ms. Semantic work waits another 145 ms or 650 ms with app matches. Exact app titles and settings skip inference. Command-O searches in the full window. This trades cold semantic latency for lower resource use. The idle timeout is 60 seconds. First-pass indexing defaults to AC power. Existing explicit preferences and incremental indexing remain intact.
+- No prewarming on panel open. Keyword search starts immediately. Metadata waits 85 ms. Semantic work starts after 230 ms cold, 95 ms with a running encoder, or 735 ms with app matches. Exact app titles and settings skip inference. Command-O searches in the full window. This trades cold semantic latency for lower resource use. The idle timeout is 60 seconds. First-pass indexing defaults to AC power. Existing explicit preferences and incremental indexing remain intact.
 
 ## Verification to continue
 
-The 13 focused AppSearch and QuickTools tests passed in an isolated Swift 6.2 Linux package. AppKit sources passed syntax parsing. Check the latest [CI run](https://github.com/ronraisch/DigUp/actions/workflows/ci.yml) for full build and tests. Run the steps below on a Mac before treating this as a tested daily launcher. No battery savings or latency numbers have been measured yet.
+The local macOS 15.6.1 build passed 138 tests with both model files, including reference vectors. Use -debugOffscreen YES -debugQuery test -debugBenchmark "first|second" -debugQuit YES with disposable queries to log keyword and hybrid result readiness. This measures data availability before drawing. Check the latest [CI run](https://github.com/ronraisch/DigUp/actions/workflows/ci.yml) for full build and tests. Run the steps below on a Mac before treating this as a tested daily launcher. No battery savings or latency numbers have been measured yet.
 
 1. Build and launch the test profile. Use Shift-Command-Space before changing any system shortcuts. Confirm fast Return on saf, vsc, כרום, בירםצק and settings keyboard. Verify battery, Wi-Fi and privacy panes on the installed OS. Check app launching when already running and keyboard navigation as later results arrive.
 2. Test sqrt(81)+2^3, 72 kg to lbs, 5:20 min/km to km/h, 100 USD to ILS, cached offline rates and invalid expressions. Verify Return and Command-C. Test rapid edits, Escape and reopening while a request is pending.
