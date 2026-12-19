@@ -221,7 +221,7 @@ private struct GeneralSettings: View {
                 }
             }
             Section {
-                Toggle("Find exact names outside chosen folders with Spotlight", isOn: $systemNames)
+                Toggle("Find recent files and partial names, including Spotlight matches outside chosen folders", isOn: $systemNames)
                 Toggle("Download daily currency rates on demand (Frankfurter)", isOn: $currencyOnline)
                 Toggle(isOn: $searchApps) {
                     VStack(alignment: .leading, spacing: 2) {

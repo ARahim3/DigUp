@@ -125,6 +125,10 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // watchQueue only
     private var watcher: FolderWatcher?
+    // Names only, never contents. Bounded even during a bulk copy. Owned by watchQueue.
+    private var recentPaths: [String] = []
+    private var recentSearch: (FilenameMatches, @MainActor @Sendable ([String]) -> Void)?
+
     /// The chosen folders and the skipped ones as the watcher reports paths (real paths too: /private/var for /var).
     private var watchedRoots: [String] = []
     private var watchedSkips: [String] = []
@@ -397,6 +401,8 @@ nonisolated final class Engine: @unchecked Sendable {
     /// Watches the chosen folders that are there (a missing one is picked up when a drive connects).
     private func startWatching() {
         watcher = nil
+        recentPaths.removeAll()
+        publishRecent()
         let (roots, excluded) = lock.withLock { (self.roots, self.excluded) }
         let present = roots.filter(AppSettings.isFolder)
         func spellings(_ folders: [URL]) -> [String] {
@@ -464,9 +470,21 @@ nonisolated final class Engine: @unchecked Sendable {
     private func foldersChanged(_ changes: [FolderWatcher.Change]) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let types = Set(lock.withLock { excludedTypes })
-        let paths = changes.filter { change in
+        let visible = changes.filter { change in
             watchedRoots.contains { Rules.isWalked(change.path, root: $0, home: home, excluded: watchedSkips) }
-                && Rules.changeMayMatter(change.path, isFolder: change.isFolder, excludedExtensions: types)
+                && (change.isFolder || !types.contains((change.path as NSString).pathExtension.lowercased()))
+        }
+        if !AppSettings.searchNames {
+            recentPaths.removeAll()
+            recentSearch = nil
+        } else if !visible.isEmpty {
+            var seen = Set<String>()
+            recentPaths = (visible.suffix(256).reversed().map(\.path) + recentPaths)
+                .filter { seen.insert($0).inserted }.prefix(256).map { $0 }
+            publishRecent()
+        }
+        let paths = visible.filter {
+            Rules.changeMayMatter($0.path, isFolder: $0.isFolder, excludedExtensions: types)
         }.map(\.path)
         guard !paths.isEmpty else { return }
         log("watch: \(paths.count) changed (\((paths.first as NSString?)?.lastPathComponent ?? ""))")
@@ -476,6 +494,24 @@ nonisolated final class Engine: @unchecked Sendable {
         }
         syncDebounce = work
         watchQueue.asyncAfter(deadline: .now() + 0.75, execute: work)
+    }
+
+    func watchNames(_ names: FilenameMatches, receive: @escaping @MainActor @Sendable ([String]) -> Void) {
+        watchQueue.async { [self] in
+            recentSearch = (names, receive)
+            publishRecent()
+        }
+    }
+
+    func stopWatchingNames() {
+        watchQueue.async { [self] in recentSearch = nil }
+    }
+
+    private func publishRecent() {
+        guard let (names, receive) = recentSearch else { return }
+        let paths = names.ranked(recentPaths).lazy.filter { FileManager.default.fileExists(atPath: $0) }
+        let matches = Array(paths.prefix(24))
+        DispatchQueue.main.async { receive(matches) }
     }
 
     private func requestSync() {

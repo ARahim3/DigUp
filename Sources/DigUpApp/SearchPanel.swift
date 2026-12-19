@@ -38,7 +38,11 @@ final class SearchPanelController {
         didSet { if query != oldValue { queryChanged() } }
     }
     private(set) var answer: QuickAnswer?
-    @ObservationIgnored private let lookup = ExactNames()
+    @ObservationIgnored private let lookup = MetadataNames()
+    @ObservationIgnored private let partialLookup = MetadataNames()
+    @ObservationIgnored private var recent: [String] = []
+    @ObservationIgnored private var exact: [String] = []
+    @ObservationIgnored private var partial: [String] = []
     @ObservationIgnored private var names: [ResultRow] = []
     private(set) var results = ResultSet.empty
     private(set) var showWeaker = false
@@ -110,6 +114,9 @@ final class SearchPanelController {
         AppLauncher.shared.refresh()
         let window = self.window ?? makeWindow()
         placeWindow(window)
+        if !query.isEmpty, !isCode, answer == nil {
+            findNames(query.trimmingCharacters(in: .whitespacesAndNewlines), generation: generation)
+        }
         if AppController.offscreen { return }
         // With a window open the app is regular (it has the Dock icon), and a regular app's windows don't join another
         // app's fullscreen Space: the panel would stay on the desktop it was last shown on, and macOS would switch
@@ -150,7 +157,7 @@ final class SearchPanelController {
         generation += 1
         nameTask?.cancel()
         meaningTask?.cancel()
-        lookup.stop()
+        stopNames()
         // A cancelled lookup cannot finish on reopen. Clear it so the same text can be retried.
         if phase == .words || (phase == .empty && !query.isEmpty) || (answer != nil && answer?.value == nil) {
             query = ""
@@ -207,7 +214,7 @@ final class SearchPanelController {
         apps = []
         names = []
         answer = nil
-        lookup.stop()
+        stopNames()
         showWeaker = false
         results = .empty
         selection = nil
@@ -245,18 +252,7 @@ final class SearchPanelController {
             selection = rowIDs.first
             resizeWindow()
         }
-        // A local filename lookup must not hold up either phase of index search.
-        if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
-            nameTask = Task {
-                try? await Task.sleep(until: edited + .milliseconds(135), clock: .continuous)
-                guard !Task.isCancelled, current == generation else { return }
-                lookup.start(QuickTools.variants(typed)) { [weak self] rows in
-                    guard let self, self.generation == current else { return }
-                    self.names = rows
-                    self.refreshLocal()
-                }
-            }
-        }
+        if !code { findNames(typed, generation: current) }
         meaningTask = Task {
             guard !Task.isCancelled, current == generation else { return }
             let words = await keywordSearch.value
@@ -339,6 +335,52 @@ final class SearchPanelController {
             }
         } else { return false }
         return true
+    }
+
+    private func stopNames() {
+        lookup.stop()
+        partialLookup.stop()
+        engine.stopWatchingNames()
+        recent = []
+        exact = []
+        partial = []
+    }
+
+    private func findNames(_ typed: String, generation current: Int) {
+        guard !typed.isEmpty, typed.count <= 255, AppSettings.searchNames else {
+            if !names.isEmpty {
+                names = []
+                refreshLocal()
+            }
+            return
+        }
+        nameTask = Task {
+            try? await Task.sleep(for: .milliseconds(135))
+            guard !Task.isCancelled, current == generation else { return }
+            let match = FilenameMatches(typed)
+            engine.watchNames(match) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.recent = paths
+                self.mergeNames(match)
+            }
+            lookup.start(match, partial: false) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.exact = paths
+                self.mergeNames(match)
+            }
+            partialLookup.start(match, partial: true) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.partial = paths
+                self.mergeNames(match)
+            }
+        }
+    }
+
+    private func mergeNames(_ match: FilenameMatches) {
+        let paths = Array(match.ranked(recent + exact + partial).prefix(24))
+        guard paths != names.map(\.id) else { return }
+        names = paths.map { ResultRow(local: URL(fileURLWithPath: $0, isDirectory: false)) }
+        refreshLocal()
     }
 
     private func shortcuts(_ typed: String) -> [ResultRow] {

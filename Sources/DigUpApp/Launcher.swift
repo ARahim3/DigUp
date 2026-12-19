@@ -80,11 +80,11 @@ enum SettingsLinks {
     }
 }
 
-/// An exact name lookup against the existing macOS metadata index. No crawl or persistent watcher.
-final class ExactNames: NSObject {
+/// Short-lived, local Spotlight query. Keep exact results independent of broad substring matches.
+final class MetadataNames: NSObject {
     private var running: NSMetadataQuery?
     private var timeout: Task<Void, Never>?
-    private var completion: (([ResultRow]) -> Void)?
+    private var completion: (([String]) -> Void)?
 
     func stop() {
         timeout?.cancel()
@@ -98,13 +98,21 @@ final class ExactNames: NSObject {
         completion = nil
     }
 
-    func start(_ names: [String], receive: @escaping ([ResultRow]) -> Void) {
+    func start(_ names: FilenameMatches, partial: Bool, receive: @escaping ([String]) -> Void) {
         stop()
         let q = NSMetadataQuery()
         q.searchScopes = [NSMetadataQueryLocalComputerScope]
-        // NSMetadataQuery raises an Objective-C exception for a one-child OR.
-        // Numeric and mixed-layout input often has only one spelling.
-        let predicates = names.map { NSPredicate(format: "%K ==[cd] %@", NSMetadataItemFSNameKey, $0) }
+        q.sortDescriptors = [NSSortDescriptor(key: NSMetadataItemDateAddedKey, ascending: false)]
+        // Spotlight raises an Objective-C exception for a one-child compound predicate.
+        let predicates: [NSPredicate]
+        if partial {
+            predicates = names.partials.map { words in
+                let parts = words.map { NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, $0) }
+                return parts.count == 1 ? parts[0] : NSCompoundPredicate(andPredicateWithSubpredicates: parts)
+            }
+        } else {
+            predicates = names.variants.map { NSPredicate(format: "%K ==[cd] %@", NSMetadataItemFSNameKey, $0) }
+        }
         guard let first = predicates.first else { return }
         q.predicate = predicates.count == 1 ? first : NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
         completion = receive
@@ -130,11 +138,11 @@ final class ExactNames: NSObject {
     private func finish() {
         guard let q = running else { return }
         q.disableUpdates()
-        let rows = (0..<min(6, q.resultCount)).compactMap { i -> ResultRow? in
+        let rows = (0..<min(48, q.resultCount)).compactMap { i -> String? in
             guard let item = q.result(at: i) as? NSMetadataItem,
                 let path = item.value(forAttribute: NSMetadataItemPathKey) as? String
             else { return nil }
-            return ResultRow(local: URL(fileURLWithPath: path, isDirectory: false))
+            return path
         }
         let receive = completion
         stop()

@@ -681,6 +681,7 @@ enum DebugHooks {
 
     private static func keyEvent(_ name: String, window: Int) -> NSEvent? {
         let table: [String: (UInt16, String, NSEvent.ModifierFlags)] = [
+            "cmd+return": (36, "\r", .command),
             "down": (125, "\u{F701}", []), "up": (126, "\u{F700}", []), "space": (49, " ", []),
             "esc": (53, "\u{1B}", []), "return": (36, "\r", []), "cmd+c": (8, "c", .command),
             "cmd+y": (16, "y", .command), "left": (123, "\u{F702}", []), "right": (124, "\u{F703}", []),

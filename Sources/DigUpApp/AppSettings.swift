@@ -59,6 +59,10 @@ nonisolated struct AppSettings: Sendable {
         return defaults
     }()
 
+    static var searchNames: Bool {
+        defaults.object(forKey: "systemNames") == nil || defaults.bool(forKey: "systemNames")
+    }
+
     static func load() -> AppSettings {
         let defaults = Self.defaults
         return AppSettings(

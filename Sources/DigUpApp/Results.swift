@@ -171,7 +171,7 @@ struct ResultRow: Identifiable, Equatable {
     }
 
     /// "Screenshot", "PDF", "Application": what it is, for VoiceOver.
-    var kindTitle: String { isLocalName ? (settingsLink == nil ? "Spotlight match" : "System Settings") : (isApp ? "Application" : kind.title) }
+    var kindTitle: String { isLocalName ? (settingsLink == nil ? "Name match" : "System Settings") : (isApp ? "Application" : kind.title) }
 
     static func clock(_ seconds: Double) -> String {
         let total = Int(seconds)
@@ -211,7 +211,7 @@ enum ResultGroupKind: CaseIterable {
         case .audio: "Audio"
         case .code: "Code"
         case .apps: "Applications & Settings"
-        case .names: "Exact names · Spotlight"
+        case .names: "Files & folders by name"
         }
     }
 
@@ -282,8 +282,8 @@ struct ResultSet: Equatable {
     func withApps(_ apps: [ResultRow], names: [ResultRow]) -> ResultSet {
         var set = self
         set.groups.removeAll { $0.kind == .apps || $0.kind == .names }
-        let indexed = Set(set.strongRows.map(\.id) + apps.map(\.id))
-        let extra = names.filter { !indexed.contains($0.id) }
+        let indexed = Set(set.groups.flatMap { $0.rows.map(\.id) } + apps.map(\.id))
+        let extra = Array(names.lazy.filter { !indexed.contains($0.id) }.prefix(6))
         if !extra.isEmpty {
             set.weaker.removeAll { row in extra.contains { $0.id == row.id } }
             set.groups.insert(ResultGroup(kind: .names, rows: extra, total: extra.count), at: 0)
