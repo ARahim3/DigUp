@@ -1011,7 +1011,7 @@ nonisolated final class Engine: @unchecked Sendable {
     private func vector(for text: String, code: Bool) -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
         if let cached = vectorCache[key] { scheduleIdleExit(); return cached }
-        guard let worker = runningEncoder() else { return nil }
+        guard let worker = runningEncoder(code: code) else { return nil }
         defer { scheduleIdleExit() }
         // A newer edit may have arrived while the cold worker started.
         guard lock.withLock({ newestTyped == key }) else { return nil }
@@ -1027,13 +1027,20 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func runningEncoder() -> EmbeddingWorker? {
+    private func runningEncoder(code: Bool) -> EmbeddingWorker? {
         if let encoder { return encoder }
         guard !encoderFailed else { return nil }
         let python = try? WorkerConfig.fromEnvironment()
         // Still downloading: no meaning search yet, which isn't a failure.
         guard python != nil || FileManager.default.fileExists(
             atPath: modelsDirectory.appendingPathComponent(ModelFiles.text.name).path) else { return nil }
+        // The first semantic request needs both resources. Read only the active
+        // index while the helper starts, on the same queue as keyword reads.
+        searchQueue.async { [self] in
+            guard let active = code ? codeSearcher : searcher, !active.vectorsLoaded else { return }
+            do { try active.reload() }
+            catch { log("can't load vectors: \(error)") }
+        }
         update { $0.encoder = .starting }
         let started = Date()
         do {
@@ -1048,6 +1055,7 @@ nonisolated final class Engine: @unchecked Sendable {
             update { $0.encoder = .ready }
             return worker
         } catch {
+            releaseSearchVectors()
             encoderFailed = true
             log("encoder: can't start: \(error)")
             update { $0.encoder = .unavailable }
@@ -1063,17 +1071,21 @@ nonisolated final class Engine: @unchecked Sendable {
             guard encoder != nil else { return }
             log("encoder: idle for \(Int(encoderIdleSeconds)) s, stopping")
             stopEncoder()
-            searchQueue.async { [self] in
-                searcher?.releaseVectors()
-                codeSearcher?.releaseVectors()
-                returnFreedMemory()
-            }
         }
         encoderIdleExit = exit
         encoderQueue.asyncAfter(deadline: .now() + encoderIdleSeconds, execute: exit)
     }
 
+    private func releaseSearchVectors() {
+        searchQueue.async { [self] in
+            searcher?.releaseVectors()
+            codeSearcher?.releaseVectors()
+            returnFreedMemory()
+        }
+    }
+
     private func stopEncoder() {
+        releaseSearchVectors()
         encoder?.close()
         encoder = nil
         vectorCache.removeAll()

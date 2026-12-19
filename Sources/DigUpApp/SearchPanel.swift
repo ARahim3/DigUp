@@ -253,20 +253,30 @@ final class SearchPanelController {
             resizeWindow()
         }
         if !code { findNames(typed, generation: current) }
+        // Publish keywords independently so a warm encoder can run during the
+        // index read. Await this task before publishing any final results.
+        let publishedWords = Task {
+            let words = await keywordSearch.value
+            if current == generation { show(words, query: text, phase: .words) }
+            return words.isEmpty
+        }
         meaningTask = Task {
             guard !Task.isCancelled, current == generation else { return }
-            let words = await keywordSearch.value
-            guard !Task.isCancelled, current == generation else { return }
-            show(words, query: text, phase: .words)
-
             // Short prefixes and partially typed calculations are often quick actions.
             let tentative = typed.count < 3 || typed.first?.isNumber == true
-            let pause: Duration = tentative ? Self.typingPause : .milliseconds(65)
+            let pause: Duration = tentative ? Self.typingPause : .milliseconds(encoder == .ready ? 20 : 65)
             try? await Task.sleep(until: edited + pause, clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             // On login an app title can arrive before the first scan has published any names.
             // Give it the same bounded grace period as app matches when the index has no hits.
-            if !apps.isEmpty || (!code && words.isEmpty && AppLauncher.shared.discoveringApps) {
+            var waitForApp = !apps.isEmpty
+            if !code && AppLauncher.shared.discoveringApps {
+                let noWords = await publishedWords.value
+                guard !Task.isCancelled, current == generation else { return }
+                waitForApp = !apps.isEmpty || (noWords && AppLauncher.shared.discoveringApps)
+            }
+            if waitForApp {
+                _ = await publishedWords.value
                 try? await Task.sleep(until: edited + .milliseconds(735), clock: .continuous)
                 guard !Task.isCancelled, current == generation else { return }
             }
@@ -279,6 +289,8 @@ final class SearchPanelController {
             }
             let embedStarted = Date()
             let vector = await engine.embedQuery(text, code: code)
+            let embedded = Date()
+            _ = await publishedWords.value
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
             let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
@@ -287,7 +299,7 @@ final class SearchPanelController {
             show(hits, query: text, phase: vector == nil ? .wordsOnly : .meaning)
             let shown = Date(), keystroke = typedAt
             log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(hits.count) hits "
-                + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: searchStarted)) · "
+                + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: embedded)) · "
                 + "search \(ms(since: searchStarted, until: searched)) · shown \(ms(since: keystroke, until: shown)) after "
                 + "the last keystroke")
             DispatchQueue.main.async {
