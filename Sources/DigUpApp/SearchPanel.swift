@@ -55,6 +55,7 @@ final class SearchPanelController {
     @ObservationIgnored private var window: SearchPanelWindow?
     @ObservationIgnored weak var field: NSTextField?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var nameTask: Task<Void, Never>?
     @ObservationIgnored private var meaningTask: Task<Void, Never>?
     /// The apps the query names: the first group, whatever the index finds.
     @ObservationIgnored private var apps: [ResultRow] = []
@@ -147,6 +148,7 @@ final class SearchPanelController {
 
     func hide() {
         generation += 1
+        nameTask?.cancel()
         meaningTask?.cancel()
         lookup.stop()
         // A cancelled lookup cannot finish on reopen. Clear it so the same text can be retried.
@@ -191,7 +193,9 @@ final class SearchPanelController {
         generation += 1
         let current = generation
         typedAt = Date()
+        let edited = ContinuousClock.now
         navigated = false
+        nameTask?.cancel()
         meaningTask?.cancel()
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let codeText = CodeQuery.text(of: typed)
@@ -226,33 +230,42 @@ final class SearchPanelController {
             if answer?.value != nil { onFinalResults?() }
             return
         }
+        // Start the index read while the main actor ranks apps and lays out shortcuts.
+        let keywordSearch = Task.detached(priority: .userInitiated) { [engine] in
+            await engine.search(text, vector: nil, prefixLast: true, code: code)
+        }
         apps = code ? [] : shortcuts(typed)
         results = results.withApps(apps, names: names)
         selection = rowIDs.first
         phase = .words
         resizeWindow()
-        meaningTask = Task {
-            // Count delays from the edit so a slow keyword search doesn't add another full pause.
-            let edited = ContinuousClock.now
-            guard !Task.isCancelled, current == generation else { return }
-            let words = await engine.search(text, vector: nil, prefixLast: true, code: code)
-            guard !Task.isCancelled, current == generation else { return }
-            show(words, query: text, phase: .words)
-            try? await Task.sleep(until: edited + .milliseconds(85), clock: .continuous)
-            guard !Task.isCancelled, current == generation else { return }
-            if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
+        // A local filename lookup must not hold up either phase of index search.
+        if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
+            nameTask = Task {
+                try? await Task.sleep(until: edited + .milliseconds(135), clock: .continuous)
+                guard !Task.isCancelled, current == generation else { return }
                 lookup.start(QuickTools.variants(typed)) { [weak self] rows in
                     guard let self, self.generation == current else { return }
                     self.names = rows
                     self.refreshLocal()
                 }
             }
-            // Allow quick launches to finish before starting the GPU or loading the vector matrix.
-            // Reuse the running encoder after the metadata debounce. Cold searches still wait for a pause.
-            let pause: Duration = encoder == .ready ? .milliseconds(95) : Self.typingPause
-            let delay: Duration = apps.isEmpty ? pause : .milliseconds(735)
-            try? await Task.sleep(until: edited + delay, clock: .continuous)
+        }
+        meaningTask = Task {
             guard !Task.isCancelled, current == generation else { return }
+            let words = await keywordSearch.value
+            guard !Task.isCancelled, current == generation else { return }
+            show(words, query: text, phase: .words)
+
+            // Short prefixes and partially typed calculations are often quick actions.
+            let tentative = typed.count < 3 || typed.first?.isNumber == true
+            let pause: Duration = tentative ? Self.typingPause : .milliseconds(65)
+            try? await Task.sleep(until: edited + pause, clock: .continuous)
+            guard !Task.isCancelled, current == generation else { return }
+            if !apps.isEmpty {
+                try? await Task.sleep(until: edited + .milliseconds(735), clock: .continuous)
+                guard !Task.isCancelled, current == generation else { return }
+            }
             if !code && (apps.first?.settingsLink != nil || apps.contains(where: {
                 $0.name.caseInsensitiveCompare(typed) == .orderedSame
             })) {

@@ -105,12 +105,15 @@ public final class LlamaEmbedder: Embedder {
         let known = Self.modelInfo
         info = WorkerInfo(model: known.model, revision: known.revision, runtime: known.runtime, dtype: known.dtype,
                           dim: embeddingSize, textOnly: textOnly, loadSeconds: nil)
-        // The first calls build the Metal pipelines: pay that now (the panel is opening).
-        do {
-            for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
-        } catch {
-            close()
-            throw error
+        // The query worker starts with a real request waiting. Let that request build its own pipelines.
+        // Keep the original warm-up for bulk indexing and performance calibration.
+        if !textOnly {
+            do {
+                for _ in 0..<2 { _ = try embedTexts([Prompts.query("warm up")]) }
+            } catch {
+                close()
+                throw error
+            }
         }
         let seconds = (Date().timeIntervalSince(started) * 100).rounded() / 100
         info = WorkerInfo(model: info.model, revision: info.revision, runtime: info.runtime, dtype: info.dtype,

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds llama.cpp (MIT), the embedding runtime: the pinned build tag plus scripts/llama.cpp-no-logits.patch, as static
+# Builds llama.cpp (MIT), the embedding runtime: the pinned build tag plus the logits and startup patches, as static
 # libraries combined into Vendor/llama/lib/libllamacpp.a, with the headers in Vendor/llama/include (all out of git).
 # Metal shaders are embedded and compiled on first use, so no Metal toolchain is needed. CMake comes from PATH, or from
 # a venv in Vendor/ (needs uv). Does nothing when that build is already there; build.sh runs it every time.
@@ -15,7 +15,7 @@ COMMIT=4d756bc72bf00a4aacf410ae15a2d315f3db400d   # TAG's commit: a tag can be m
 # A new TAG ships only if `swift test` passes: ReferenceVectorTests checks it makes the same vectors, so every index is
 # kept. If it fails, keep this TAG, or bump LlamaEmbedder.vectorVersion and write the reference vectors again
 # (DIGUP_WRITE_REFERENCE=1 swift test --filter ReferenceVectorTests): every index then embeds again.
-PATCH=scripts/llama.cpp-no-logits.patch
+PATCHES=(scripts/llama.cpp-no-logits.patch scripts/llama.cpp-startup.patch)
 SOURCE="${LLAMA_SOURCE:-Vendor/llama.cpp}"
 BUILD="${LLAMA_BUILD:-Vendor/llama-build}"
 OUT=Vendor/llama
@@ -29,7 +29,7 @@ elif command -v glslc > /dev/null; then
 else
   FLAVOR=cpu
 fi
-STAMP="$TAG $(shasum -a 256 "$PATCH" 2>/dev/null | cut -c1-12 || sha256sum "$PATCH" | cut -c1-12) $FLAVOR"
+STAMP="$TAG $(cat "${PATCHES[@]}" | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-12) $FLAVOR"
 if [[ ( -f "$OUT/lib/libllamacpp.a" || -f "$OUT/lib/libllama.so" || -f "$OUT/lib/llama.dll" ) \
       && "$(cat "$OUT/BUILD" 2>/dev/null)" == "$STAMP" ]]; then
   exit 0
@@ -50,14 +50,15 @@ if [[ "$(git -C "$SOURCE" rev-parse HEAD)" != "$COMMIT" ]]; then
   echo "llama.cpp's $TAG isn't commit $COMMIT here: not building it" >&2
   exit 1
 fi
-# Without the patch, every input token costs 1 MiB of logits that an embedding model never produces (262k vocabulary).
-# Its path is absolute: git -C reads a relative one from the source folder, which LLAMA_SOURCE can put anywhere.
-if git -C "$SOURCE" apply --check "$PWD/$PATCH" 2>/dev/null; then
-  git -C "$SOURCE" apply "$PWD/$PATCH"
-elif ! git -C "$SOURCE" apply --reverse --check "$PWD/$PATCH" 2>/dev/null; then
-  echo "$PATCH doesn't apply to $SOURCE, and isn't applied already: not building it" >&2
-  exit 1
-fi
+# Apply separately so existing checkouts with the logits patch can be upgraded in place.
+for patch in "${PATCHES[@]}"; do
+  if git -C "$SOURCE" apply --check "$PWD/$patch" 2>/dev/null; then
+    git -C "$SOURCE" apply "$PWD/$patch"
+  elif ! git -C "$SOURCE" apply --reverse --check "$PWD/$patch" 2>/dev/null; then
+    echo "$patch doesn't apply to $SOURCE, and isn't applied already: not building it" >&2
+    exit 1
+  fi
+done
 
 if ! command -v cmake > /dev/null; then
   if [[ ! -x Vendor/cmake-venv/bin/cmake ]]; then

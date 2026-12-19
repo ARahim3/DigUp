@@ -1,0 +1,60 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 6cc0b20..ab77845 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -806,7 +806,8 @@ llama_model_loader::llama_model_loader(
+                 ? format("%s[%s,%zu]", gguf_type_name(type), gguf_type_name(gguf_get_arr_type(metadata, i)), gguf_get_arr_n(metadata, i))
+                 : gguf_type_name(type);
+
+-            std::string value          = gguf_kv_to_str(metadata, i);
++            // The type already includes the element count. Avoid formatting the entire vocabulary for a 40-byte log.
++            std::string value = type == GGUF_TYPE_ARRAY ? "..." : gguf_kv_to_str(metadata, i);
+             const size_t MAX_VALUE_LEN = 40;
+             if (value.size() > MAX_VALUE_LEN) {
+                 value = format("%s...", value.substr(0, MAX_VALUE_LEN - 3).c_str());
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index de20c75..3015879 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2123,6 +2123,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
++                bpe_ranks.reserve(n_merges);
+                 for (int i = 0; i < n_merges; i++) {
+                     const std::string word = gguf_get_arr_str(ctx, merges_keyidx, i);
+                     //GGML_ASSERT(unicode_cpts_from_utf8(word).size() > 0);
+@@ -2137,7 +2138,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                         second = word.substr(pos + 1);
+                     }
+
+-                    bpe_ranks.emplace(std::make_pair(first, second), i);
++                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
+                 }
+             }
+
+@@ -2234,6 +2235,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
++                bpe_ranks.reserve(n_merges);
+                 for (int i = 0; i < n_merges; i++) {
+                     const std::string word = gguf_get_arr_str(ctx, merges_keyidx, i);
+
+@@ -2247,7 +2249,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                         second = word.substr(pos + 1);
+                     }
+
+-                    bpe_ranks.emplace(std::make_pair(first, second), i);
++                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
+                 }
+             }
+
+@@ -2626,6 +2628,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         toktypes = (const int * ) gguf_get_arr_data(ctx, toktype_idx);
+     }
+
++    token_to_id.reserve(n_tokens);
+     id_to_token.resize(n_tokens);
+
+     for (uint32_t i = 0; i < n_tokens; i++) {

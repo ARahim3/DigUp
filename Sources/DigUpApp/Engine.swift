@@ -977,6 +977,8 @@ nonisolated final class Engine: @unchecked Sendable {
         if let cached = vectorCache[key] { scheduleIdleExit(); return cached }
         guard let worker = runningEncoder() else { return nil }
         defer { scheduleIdleExit() }
+        // A newer edit may have arrived while the cold worker started.
+        guard lock.withLock({ newestTyped == key }) else { return nil }
         do {
             let values = try worker.embedTexts([code ? Prompts.codeQuery(text) : Prompts.query(text)]).first ?? []
             let vector = QueryVector(values: values, source: worker.info.vectorSource)
@@ -1006,7 +1008,7 @@ nonisolated final class Engine: @unchecked Sendable {
             config.qos = .userInitiated
             let worker = try EmbeddingWorker(config, textOnly: true)
             encoder = worker
-            log("encoder: ready in \(ms(since: started)) (model load and warm-up \(worker.info.loadSeconds ?? 0) s)")
+            log("encoder: ready in \(ms(since: started)) (model load \(worker.info.loadSeconds ?? 0) s)")
             update { $0.encoder = .ready }
             return worker
         } catch {

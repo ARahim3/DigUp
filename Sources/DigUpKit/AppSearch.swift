@@ -18,11 +18,10 @@ public struct AppName: Sendable, Equatable {
     }
 
     /// How well `query` matches (already `AppSearch.normalized`): nil for not at all, higher for better.
-    func score(_ query: String) -> Int? {
+    func score(_ query: String, parts: [String]) -> Int? {
         guard !query.isEmpty else { return nil }
         if folded == query { return 1000 }
         if folded.hasPrefix(query) { return 800 }
-        let parts = query.split(separator: " ").map(String.init)
         if Self.startsWords(parts, of: words) { return 600 }
         if parts.count == 1, query.count >= 2, initials.hasPrefix(query) { return 500 }
         return nil
@@ -86,12 +85,13 @@ public enum AppSearch {
                                  boost: (App) -> Int = { _ in 0 }, limit: Int) -> [App] {
         let query = normalized(query)
         guard !query.isEmpty, limit > 0 else { return [] }
+        let parts = query.split(separator: " ").map(String.init)
         var scored: [(app: App, score: Int, length: Int, name: String)] = []
         for app in apps {
             let all = names(app)
             guard let first = all.first else { continue }
             let best = all.enumerated().compactMap { index, name in
-                name.score(query).map { $0 - (index == 0 ? 0 : otherNamePenalty) }
+                name.score(query, parts: parts).map { $0 - (index == 0 ? 0 : otherNamePenalty) }
             }.max()
             guard let best else { continue }
             scored.append((app, best + boost(app), first.name.count, first.folded))

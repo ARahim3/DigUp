@@ -74,6 +74,20 @@ import Testing
         }
     }
 
+    @Test(.enabled(if: modelsThere)) func firstQueryWithoutWarmupMatchesReference() throws {
+        let url = Self.folder.appendingPathComponent("vectors.json")
+        let reference = try JSONDecoder().decode(Reference.self, from: Data(contentsOf: url))
+        let encoder = try LlamaEmbedder(models: LlamaModels.locate(), textOnly: true)
+        defer { encoder.close() }
+        for input in Self.texts where input.name.hasPrefix("query") {
+            let vector = try #require(encoder.embedTexts([input.text]).first)
+            let expected = try #require(reference.vectors[input.name])
+            #expect(vector.count == expected.count)
+            let cosine = zip(vector, expected).reduce(0) { $0 + $1.0 * $1.1 }
+            #expect(cosine >= Self.agreement)
+        }
+    }
+
     static func vectors() throws -> [String: [Float]] {
         let log = FileManager.default.temporaryDirectory.appendingPathComponent("digup-reference-vectors.log")
         let embedder = try LlamaEmbedder(models: LlamaModels.locate(), textOnly: false, log: log)
