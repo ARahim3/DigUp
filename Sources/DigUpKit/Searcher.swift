@@ -160,7 +160,10 @@ public final class Searcher {
                 let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: terms) } ?? row.text(2)
                 words.append((file, row.int(1), snippet))
             }
-            if !words.isEmpty {
+            if patterns.count == 1 {
+                // Every ranked file already matched the only pattern, including prefix and code lookups.
+                for word in words { coverage[word.file] = 1 }
+            } else if !words.isEmpty {
                 let files = words.map { String($0.file) }.joined(separator: ",")
                 for pattern in patterns {
                     try store.db.query("""
@@ -379,13 +382,20 @@ public final class Searcher {
         "صورة", "صور", "لقطة", "شاشة", "فيديو", "ملف", "مستند",
     ]
 
+    // Split on the same Unicode scalars as CharacterSet.alphanumerics.inverted,
+    // without constructing an inverted character set on each keystroke.
+    private static func queryWords(_ text: String) -> [String] {
+        let letters = CharacterSet.alphanumerics
+        return SearchText.normalized(text).lowercased().unicodeScalars
+            .split { !letters.contains($0) }.map(String.init)
+    }
+
     /// The content words of a query, normalized as keyword search keeps its text (`SearchText`). Kind words
     /// ("screenshot", "video") and stopwords are dropped: they describe what to look for, not what's in it. Words of
     /// two letters or more count; a Bengali letter with its vowel sign ("মা") is two.
     public static func terms(_ text: String) -> [String] {
         var seen = Set<String>()
-        return SearchText.normalized(text).lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        return queryWords(text)
             .filter { $0.unicodeScalars.count >= 2 && !stopwords.contains($0) && seen.insert($0).inserted }
     }
 
@@ -428,7 +438,7 @@ public final class Searcher {
     /// Kinds the query asks for ("…in a video", "screenshot of…", "ভিডিওতে"): a soft boost, not a filter. Bengali
     /// attaches case endings, so a Bengali kind word also counts at the start of a longer word.
     static func kindHints(_ text: String) -> Set<FileKind> {
-        Set(SearchText.normalized(text).lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        Set(queryWords(text)
             .compactMap { word in
                 kindWords[word] ?? kindWords.first { key, _ in
                     SearchText.inflects(key) && key.unicodeScalars.count >= 3 && word.hasPrefix(key)

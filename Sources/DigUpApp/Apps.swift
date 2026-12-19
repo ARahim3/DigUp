@@ -48,6 +48,7 @@ final class AppLauncher {
     private(set) var apps: [InstalledApp] = []
     private var scannedAt = Date.distantPast
     private var scanning = false
+    var discoveringApps: Bool { scanning && apps.isEmpty && isOn }
     /// Launches from the panel, by path (`appLaunches` in defaults).
     private var launches: [String: Int]
     /// The apps found changed (the first read, an app installed or removed).

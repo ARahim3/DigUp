@@ -152,7 +152,9 @@ final class SearchPanelController {
         meaningTask?.cancel()
         lookup.stop()
         // A cancelled lookup cannot finish on reopen. Clear it so the same text can be retried.
-        if phase == .words || (answer != nil && answer?.value == nil) { query = "" }
+        if phase == .words || (phase == .empty && !query.isEmpty) || (answer != nil && answer?.value == nil) {
+            query = ""
+        }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -235,10 +237,14 @@ final class SearchPanelController {
             await engine.search(text, vector: nil, prefixLast: true, code: code)
         }
         apps = code ? [] : shortcuts(typed)
-        results = results.withApps(apps, names: names)
-        selection = rowIDs.first
-        phase = .words
-        resizeWindow()
+        // Expand immediately for actionable shortcuts. Otherwise let show() size the
+        // panel with the first results instead of laying out an empty list first.
+        if phase != .empty || !apps.isEmpty { phase = .words }
+        if !apps.isEmpty {
+            results = results.withApps(apps, names: names)
+            selection = rowIDs.first
+            resizeWindow()
+        }
         // A local filename lookup must not hold up either phase of index search.
         if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
             nameTask = Task {
@@ -262,7 +268,9 @@ final class SearchPanelController {
             let pause: Duration = tentative ? Self.typingPause : .milliseconds(65)
             try? await Task.sleep(until: edited + pause, clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
-            if !apps.isEmpty {
+            // On login an app title can arrive before the first scan has published any names.
+            // Give it the same bounded grace period as app matches when the index has no hits.
+            if !apps.isEmpty || (!code && words.isEmpty && AppLauncher.shared.discoveringApps) {
                 try? await Task.sleep(until: edited + .milliseconds(735), clock: .continuous)
                 guard !Task.isCancelled, current == generation else { return }
             }
@@ -349,6 +357,10 @@ final class SearchPanelController {
     private func refreshLocal() {
         results = results.withApps(apps, names: names)
         if !navigated || !rowIDs.contains(where: { $0 == selection }) { selection = rowIDs.first }
+        if !results.isEmpty, phase == .empty {
+            phase = .words
+            resizeWindow()
+        }
     }
 
     func toggleWeaker() {
