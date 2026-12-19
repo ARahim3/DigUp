@@ -68,7 +68,7 @@ final class AppController {
         statusMenu.onPauseChanged = { [weak self] paused in self?.engine.setPaused(paused) }
         statusMenu.onCheckForUpdates = { [weak self] in self?.updates.checkNow() }
         updates.onSessionEnded = { [weak self] in self?.windowClosed() }
-        updates.start()
+        // Fork builds must never replace the launcher with an upstream Sparkle release.
 
         hotkeys.onPress = { [weak self] in
             guard let self else { return }

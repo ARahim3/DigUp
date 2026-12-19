@@ -24,6 +24,31 @@ struct ResultRow: Identifiable, Equatable {
     let terms: [String]
     /// An app the panel can launch (`AppLauncher`), not a file from the index: its `kind` means nothing.
     let isApp: Bool
+    private(set) var settingsLink: URL? = nil
+    private(set) var isLocalName = false
+
+    init(local url: URL, pane: String? = nil, link: URL? = nil) {
+        self.url = url
+        id = link?.absoluteString ?? url.path
+        name = pane ?? url.lastPathComponent
+        folder = pane == nil ? tildePath(url.deletingLastPathComponent().path) : "System Settings"
+        kind = .doc
+        segment = .name
+        segmentID = 0
+        loc = nil
+        locEnd = nil
+        focus = nil
+        excerpt = nil
+        matchedMeaning = false
+        matchedWords = false
+        modified = .distantPast
+        size = 0
+        info = [:]
+        terms = []
+        isApp = false
+        settingsLink = link
+        isLocalName = true
+    }
 
     init(_ hit: SearchHit, terms: [String] = []) {
         id = hit.path
@@ -118,6 +143,7 @@ struct ResultRow: Identifiable, Equatable {
     /// "Screenshot · Oct 1, 2026 · 1440 × 900 · 2.1 MB", "PDF · … · 463 pages, 120 read so far · 23 MB",
     /// "Python · 63 lines · Oct 1, 2026 · 2 KB"
     var details: String {
+        if isLocalName { return kindTitle }
         if isApp { return info["version"].map { "Application · version \($0)" } ?? "Application" }
         if kind == .code {
             var parts = [CodeExtractor.language(of: url.path)]
@@ -145,7 +171,7 @@ struct ResultRow: Identifiable, Equatable {
     }
 
     /// "Screenshot", "PDF", "Application": what it is, for VoiceOver.
-    var kindTitle: String { isApp ? "Application" : kind.title }
+    var kindTitle: String { isLocalName ? (settingsLink == nil ? "Spotlight match" : "System Settings") : (isApp ? "Application" : kind.title) }
 
     static func clock(_ seconds: Double) -> String {
         let total = Int(seconds)
@@ -160,7 +186,7 @@ enum ResultGroupKind: CaseIterable {
     /// Code search's results (the code index; a search of it never shows anything else).
     case code
     /// Apps the query names (`AppLauncher`): the panel's first group, never in the window.
-    case apps
+    case apps, names
 
     /// The kinds of files the main index holds: the window's kind filters, ⌘2 to ⌘6.
     static let files: [ResultGroupKind] = [.screenshots, .images, .documents, .video, .audio]
@@ -184,7 +210,8 @@ enum ResultGroupKind: CaseIterable {
         case .video: "Video"
         case .audio: "Audio"
         case .code: "Code"
-        case .apps: "Applications"
+        case .apps: "Applications & Settings"
+        case .names: "Exact names · Spotlight"
         }
     }
 
@@ -197,6 +224,7 @@ enum ResultGroupKind: CaseIterable {
         case .audio: FileKind.audio.symbol
         case .code: FileKind.code.symbol
         case .apps: "square.grid.2x2"
+        case .names: "magnifyingglass"
         }
     }
 
@@ -208,7 +236,7 @@ enum ResultGroupKind: CaseIterable {
         case .video: [.video]
         case .audio: [.audio]
         case .code: [.code]
-        case .apps: []
+        case .apps, .names: []
         }
     }
 }
@@ -251,9 +279,15 @@ struct ResultSet: Equatable {
     }
 
     /// The same results with `apps` as the first group, in place of the apps they had.
-    func withApps(_ apps: [ResultRow]) -> ResultSet {
+    func withApps(_ apps: [ResultRow], names: [ResultRow]) -> ResultSet {
         var set = self
-        set.groups.removeAll { $0.kind == .apps }
+        set.groups.removeAll { $0.kind == .apps || $0.kind == .names }
+        let indexed = Set(set.strongRows.map(\.id) + apps.map(\.id))
+        let extra = names.filter { !indexed.contains($0.id) }
+        if !extra.isEmpty {
+            set.weaker.removeAll { row in extra.contains { $0.id == row.id } }
+            set.groups.insert(ResultGroup(kind: .names, rows: extra, total: extra.count), at: 0)
+        }
         if !apps.isEmpty { set.groups.insert(ResultGroup(kind: .apps, rows: apps, total: apps.count), at: 0) }
         return set
     }

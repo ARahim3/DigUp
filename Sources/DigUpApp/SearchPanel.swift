@@ -37,6 +37,9 @@ final class SearchPanelController {
     var query = "" {
         didSet { if query != oldValue { queryChanged() } }
     }
+    private(set) var answer: QuickAnswer?
+    @ObservationIgnored private let lookup = ExactNames()
+    @ObservationIgnored private var names: [ResultRow] = []
     private(set) var results = ResultSet.empty
     private(set) var showWeaker = false
     private(set) var selection: String?
@@ -52,8 +55,6 @@ final class SearchPanelController {
     @ObservationIgnored private var window: SearchPanelWindow?
     @ObservationIgnored weak var field: NSTextField?
     @ObservationIgnored private var generation = 0
-    /// The generation whose final (meaning) results are showing; late keyword results must not replace them.
-    @ObservationIgnored private var finalGeneration = -1
     @ObservationIgnored private var meaningTask: Task<Void, Never>?
     /// The apps the query names: the first group, whatever the index finds.
     @ObservationIgnored private var apps: [ResultRow] = []
@@ -105,7 +106,6 @@ final class SearchPanelController {
     func show() {
         let started = Date()
         shownAt = started
-        engine.prewarm()
         AppLauncher.shared.refresh()
         let window = self.window ?? makeWindow()
         placeWindow(window)
@@ -146,6 +146,10 @@ final class SearchPanelController {
     }
 
     func hide() {
+        generation += 1
+        meaningTask?.cancel()
+        lookup.stop()
+        if answer?.value == nil && answer != nil { query = "" }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -194,6 +198,12 @@ final class SearchPanelController {
         let code = isCode
         let text = codeText ?? typed
         apps = []
+        names = []
+        answer = nil
+        lookup.stop()
+        showWeaker = false
+        results = .empty
+        selection = nil
         guard !typed.isEmpty else {
             results = .empty
             selection = nil
@@ -209,34 +219,49 @@ final class SearchPanelController {
             resizeWindow()
             return
         }
-        // Apps by their names, now: ↩ launches the top one even before the index answers.
-        apps = code ? [] : AppLauncher.shared.matches(typed)
-        results = results.withApps(apps)
-        selection = rowIDs.first
-        if phase == .empty, !apps.isEmpty { phase = .words }
-        resizeWindow()
-        // Words now. The last word is probably half-typed, so it matches as a prefix.
-        Task {
-            let started = Date()
-            let hits = await engine.search(text, vector: nil, prefixLast: true, code: code)
-            guard current == generation, finalGeneration != current else { return }
-            show(hits, query: text, phase: .words)
-            log("search \"\(typed)\": words \(hits.count) hits in \(ms(since: started))")
+        if !code, quickAnswer(typed, generation: current) {
+            phase = .meaning
+            resizeWindow()
+            return
         }
-        // Meaning results show once typing pauses, but they're computed now (embedding, then search), so they're
-        // ready by then: the pause is the whole wait.
-        engine.embedAhead(text, code: code)
-        let showAt = ContinuousClock.now + Self.typingPause   // counted from the keystroke, not from when the task runs
+        apps = code ? [] : shortcuts(typed)
+        results = results.withApps(apps, names: names)
+        selection = rowIDs.first
+        phase = .words
+        resizeWindow()
         meaningTask = Task {
+            try? await Task.sleep(for: .milliseconds(85))
+            guard !Task.isCancelled, current == generation else { return }
+            if !code, typed.count <= 255, AppSettings.defaults.object(forKey: "systemNames") as? Bool != false {
+                lookup.start(QuickTools.variants(typed)) { [weak self] rows in
+                    guard let self, self.generation == current else { return }
+                    self.names = rows
+                    self.refreshLocal()
+                }
+            }
+            let words = await engine.search(text, vector: nil, prefixLast: true, code: code)
+            guard !Task.isCancelled, current == generation else { return }
+            show(words, query: text, phase: .words)
+            // Allow quick launches to finish before starting the GPU or loading the vector matrix.
+            let delay = apps.isEmpty ? 145 : 650
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled, current == generation else { return }
+            if !code && (apps.first?.settingsLink != nil || apps.contains(where: {
+                $0.name.caseInsensitiveCompare(typed) == .orderedSame
+            })) {
+                phase = .meaning
+                onFinalResults?()
+                return
+            }
+            engine.prewarm()
+            engine.embedAhead(text, code: code)
             let embedStarted = Date()
             let vector = await engine.embedQuery(text, code: code)
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
             let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
             let searched = Date()
-            try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
-            finalGeneration = current
             show(hits, query: text, phase: vector == nil ? .wordsOnly : .meaning)
             let shown = Date(), keystroke = typedAt
             log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(hits.count) hits "
@@ -254,7 +279,7 @@ final class SearchPanelController {
     private func show(_ hits: [SearchHit], query: String, phase: SearchPhase) {
         // Code is one group: it gets the room of all of them.
         results = ResultSet(hits, query: query, rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup)
-            .withApps(apps)
+            .withApps(apps, names: names)
         if !navigated { showWeaker = false }
         // Follow the top hit until you pick something with the arrow keys.
         if !navigated || !rowIDs.contains(where: { $0 == selection }) {
@@ -265,12 +290,42 @@ final class SearchPanelController {
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { updateQuickLook() }
     }
 
-    /// The apps were read again and some came or went: the query's apps again.
+    private func quickAnswer(_ text: String, generation current: Int) -> Bool {
+        if let result = QuickTools.calculate(text) {
+            answer = QuickAnswer(value: QuickTools.number(result), detail: "Calculator")
+        } else if let conversion = QuickTools.convert(text) {
+            switch conversion {
+            case .result(let value):
+                answer = QuickAnswer(value: value, detail: "Unit conversion")
+            case .currency(let amount, let from, let to):
+                answer = QuickAnswer(value: nil, detail: "Looking up rates…")
+                meaningTask = Task {
+                    try? await Task.sleep(for: .milliseconds(220))
+                    guard !Task.isCancelled else { return }
+                    let result = await CurrencyRates.answer(amount, from, to)
+                    guard !Task.isCancelled, current == generation else { return }
+                    answer = result
+                }
+            }
+        } else { return false }
+        return true
+    }
+
+    private func shortcuts(_ typed: String) -> [ResultRow] {
+        var rows = AppLauncher.shared.matches(typed)
+        if let pane = SettingsLinks.match(QuickTools.variants(typed)) { rows.insert(pane, at: 0) }
+        return rows
+    }
+
     private func appsChanged() {
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty, !isCode else { return }
-        apps = AppLauncher.shared.matches(typed)
-        results = results.withApps(apps)
+        guard !typed.isEmpty, !isCode, answer == nil else { return }
+        apps = shortcuts(typed)
+        refreshLocal()
+    }
+
+    private func refreshLocal() {
+        results = results.withApps(apps, names: names)
         if !navigated || !rowIDs.contains(where: { $0 == selection }) { selection = rowIDs.first }
     }
 
@@ -399,8 +454,13 @@ final class SearchPanelController {
 
     /// ↩: the file in its app, at the page or moment that matched when the app can be told where.
     func openSelected() {
+        if answer?.value != nil { copySelected(); hide(); return }
         guard let row = selectedRow else { return }
-        engine.open(row)
+        if let link = row.settingsLink {
+            if !Opener.dryRun && !NSWorkspace.shared.open(link) { NSWorkspace.shared.open(row.url) }
+        } else if row.isLocalName {
+            if !Opener.dryRun { NSWorkspace.shared.open(row.url) }
+        } else { engine.open(row) }
         hide()
     }
 
@@ -411,6 +471,12 @@ final class SearchPanelController {
     }
 
     func copySelected() {
+        if let value = answer?.value {
+            pasteboard.clearContents()
+            pasteboard.setString(value, forType: .string)
+            flash("Copied " + value)
+            return
+        }
         guard let row = selectedRow else { return }
         pasteboard.clearContents()
         // As a file, like ⌘C in Finder: paste into a folder, a chat or a mail.
@@ -495,7 +561,8 @@ final class SearchPanelController {
     }
 
     private var desiredHeight: CGFloat {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.fieldHeight : Self.expandedHeight
+        if answer != nil { return 190 }
+        return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.fieldHeight : Self.expandedHeight
     }
 
     /// Centered on the screen with the pointer, a little above the middle, like Spotlight.

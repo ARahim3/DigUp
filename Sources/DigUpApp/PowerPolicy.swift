@@ -2,7 +2,7 @@ import Foundation
 import IOKit.ps
 
 /// When the big first pass (backfill) may run: with the Mac cool (thermal state nominal or fair), not in Low Power
-/// Mode, and on AC power if indexing on battery is off (it's on by default). A few new files always index right away;
+/// Mode, and on AC power if indexing on battery is off (the default). A few new files always index right away;
 /// they take seconds.
 ///
 /// Event-driven: power-source, thermal and Low Power Mode changes call `onChange`; nothing polls.

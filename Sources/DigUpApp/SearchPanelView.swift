@@ -56,7 +56,19 @@ struct SearchPanelView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if controller.phase == .codeHint || controller.phase == .codeOff {
+        if let answer = controller.answer {
+            VStack(spacing: 6) {
+                if let value = answer.value {
+                    Button(value) { controller.openSelected() }
+                        .font(.system(size: 28, weight: .medium).monospacedDigit())
+                        .buttonStyle(.plain)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                }
+                Text(answer.detail).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if controller.phase == .codeHint || controller.phase == .codeOff {
             CodeHint(controller: controller)
         } else if controller.results.isEmpty {
             VStack(spacing: 8) {
@@ -119,6 +131,7 @@ struct SearchPanelView: View {
     /// The keys, saying where ↩ and Space go for a page or moment: "↩ Open at 0:06   ␣ Quick Look at 0:06", and for
     /// code, at which line: "↩ Open in Zed at line 12".
     private var keysText: String {
+        if let answer = controller.answer { return answer.value == nil ? "" : "↩ Copy and close   ⌘C Copy" }
         let row = controller.selectedRow
         if let row, row.kind == .code {
             let line = row.segment == .lines ? " at line \(row.codeLine)" : ""
@@ -130,6 +143,7 @@ struct SearchPanelView: View {
 
     private var statusText: String {
         if let note = controller.note { return note }
+        if controller.answer != nil { return "Quick answer" }
         switch controller.phase {
         case .words:
             return controller.encoder == .starting ? "Matching words; meaning search is warming up…" : "Matching words…"
@@ -239,7 +253,7 @@ private struct PanelRow: View {
         HStack(spacing: 10) {
             // Code's thumbnail would be a page of tiny text: its file type's icon says more.
             // So is an app's: its icon.
-            ThumbnailView(url: row.iconURL, side: 36, iconOnly: row.kind == .code || row.isApp)
+            ThumbnailView(url: row.iconURL, side: 36, iconOnly: row.kind == .code || row.isApp || row.isLocalName)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(row.title)

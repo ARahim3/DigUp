@@ -24,13 +24,13 @@ extension ResultRow {
 /// launches the top one, as in Spotlight or Alfred. The apps you launch from DigUp most, and the ones you've used
 /// lately, come first among matches as good.
 ///
-/// The folders are read when the app starts and again, in the background, each time the panel opens (at most every 30
+/// The folders are read when the app starts and again, in the background, each time the panel opens (at most every 300
 /// seconds): an app you just installed shows up the next time you look.
 final class AppLauncher {
     static let shared = AppLauncher()
     /// The most the panel shows: past a few, the name you typed fits too many apps to be much help.
     static let limit = 4
-    static let rescanAfter: TimeInterval = 30
+    static let rescanAfter: TimeInterval = 300
     /// Off in Settings: the panel finds only files.
     static let settingKey = "searchApps"
 
@@ -81,8 +81,14 @@ final class AppLauncher {
     func matches(_ query: String) -> [ResultRow] {
         guard isOn else { return [] }
         let now = Date()
-        return AppSearch.rank(query, apps, names: \.names, boost: { self.boost($0, now: now) }, limit: Self.limit)
-            .map(ResultRow.init(app:))
+        let alias = ["ביקרצק": "chrome", "כרום": "chrome", "ספארי": "safari", "הגדרות": "system settings", "פתקים": "notes"]
+        let variants = QuickTools.variants(query)
+        for term in variants {
+            let matches = AppSearch.rank(alias[term] ?? term, apps, names: \.names, boost: { self.boost($0, now: now) }, limit: Self.limit)
+                .map(ResultRow.init(app:))
+            if !matches.isEmpty { return matches }
+        }
+        return []
     }
 
     /// Opens the app (or brings it forward, if it's running), and remembers it was chosen.
