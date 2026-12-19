@@ -102,10 +102,11 @@ final class ExactNames: NSObject {
         stop()
         let q = NSMetadataQuery()
         q.searchScopes = [NSMetadataQueryLocalComputerScope]
-        q.predicate = NSCompoundPredicate(
-            orPredicateWithSubpredicates: names.map {
-                NSPredicate(format: "%K ==[cd] %@", NSMetadataItemFSNameKey, $0)
-            })
+        // NSMetadataQuery raises an Objective-C exception for a one-child OR.
+        // Numeric and mixed-layout input often has only one spelling.
+        let predicates = names.map { NSPredicate(format: "%K ==[cd] %@", NSMetadataItemFSNameKey, $0) }
+        guard let first = predicates.first else { return }
+        q.predicate = predicates.count == 1 ? first : NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
         completion = receive
         running = q
         NotificationCenter.default.addObserver(
