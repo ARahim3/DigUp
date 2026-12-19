@@ -32,53 +32,62 @@ public enum QuickTools {
         let dimension: String
         let scale: Double
         let offset: Double
+        let preferred: String
     }
 
     private static let units: [String: Unit] = {
         var map = [String: Unit]()
-        func add(_ type: String, _ names: String, _ scale: Double, _ offset: Double = 0) {
+        func add(_ type: String, _ names: String, _ scale: Double, _ offset: Double = 0, preferred: String) {
             for name in names.split(separator: " ") {
-                map[String(name)] = Unit(dimension: type, scale: scale, offset: offset)
+                map[String(name)] = Unit(dimension: type, scale: scale, offset: offset, preferred: preferred)
             }
         }
-        add("length", "m meter meters metre metres", 1)
-        add("length", "km kilometer kilometers", 1000)
-        add("length", "cm", 0.01)
-        add("length", "mm", 0.001)
-        add("length", "in inch inches", 0.0254)
-        add("length", "ft foot feet", 0.3048)
-        add("length", "yd yards", 0.9144)
-        add("length", "mi mile miles", 1609.344)
-        add("mass", "kg kilogram kilograms", 1)
-        add("mass", "g gram grams", 0.001)
-        add("mass", "lb lbs pound pounds", 0.45359237)
-        add("mass", "oz ounces", 0.028349523125)
-        add("temp", "c °c celsius", 1)
-        add("temp", "f °f fahrenheit", 5 / 9, -160 / 9)
-        add("temp", "k kelvin", 1, -273.15)
-        add("volume", "l liter liters", 1)
-        add("volume", "ml", 0.001)
-        add("volume", "gal gallon gallons", 3.785411784)
-        add("time", "s sec seconds", 1)
-        add("time", "min minutes", 60)
-        add("time", "h hr hours", 3600)
-        add("time", "d days", 86400)
-        add("speed", "km/h kph kmh", 1)
-        add("speed", "mph mi/h", 1.609344)
-        add("speed", "m/s", 3.6)
-        add("area", "m2 m²", 1)
-        add("area", "ft2 ft²", 0.09290304)
-        add("area", "km2 km²", 1e6)
-        add("area", "ha", 1e4)
-        add("energy", "j", 1)
-        add("energy", "kj", 1000)
-        add("energy", "kcal", 4184)
-        add("energy", "kwh", 3_600_000)
-        add("data", "bytes", 1)
+        add("length", "m meter meters metre metres", 1, preferred: "ft")
+        add("length", "km kilometer kilometers kilometre kilometres", 1000, preferred: "mi")
+        add("length", "cm centimeter centimeters centimetre centimetres", 0.01, preferred: "in")
+        add("length", "mm millimeter millimeters millimetre millimetres", 0.001, preferred: "in")
+        add("length", "in inch inches \" ” ″", 0.0254, preferred: "cm")
+        add("length", "ft foot feet ' ’ ′", 0.3048, preferred: "m")
+        add("length", "yd yard yards", 0.9144, preferred: "m")
+        add("length", "mi mile miles", 1609.344, preferred: "km")
+        add("mass", "kg kilogram kilograms", 1, preferred: "lb")
+        add("mass", "g gram grams", 0.001, preferred: "oz")
+        add("mass", "lb lbs pound pounds", 0.45359237, preferred: "kg")
+        add("mass", "oz ounce ounces", 0.028349523125, preferred: "g")
+        add("temp", "c °c celsius", 1, preferred: "°F")
+        add("temp", "f °f fahrenheit", 5 / 9, -160 / 9, preferred: "°C")
+        add("temp", "k kelvin", 1, -273.15, preferred: "°C")
+        add("volume", "l liter liters litre litres", 1, preferred: "gal")
+        add("volume", "ml milliliter milliliters millilitre millilitres", 0.001, preferred: "fl oz")
+        add("volume", "floz", 0.0295735295625, preferred: "mL")
+        add("volume", "pt pint pints", 0.473176473, preferred: "mL")
+        add("volume", "qt quart quarts", 0.946352946, preferred: "L")
+        add("volume", "gal gallon gallons", 3.785411784, preferred: "L")
+        add("time", "s sec secs second seconds", 1, preferred: "min")
+        add("time", "min mins minute minutes", 60, preferred: "h")
+        add("time", "h hr hrs hour hours", 3600, preferred: "min")
+        add("time", "d day days", 86400, preferred: "h")
+        add("speed", "km/h kph kmh", 1, preferred: "mph")
+        add("speed", "mph mi/h", 1.609344, preferred: "km/h")
+        add("speed", "m/s", 3.6, preferred: "km/h")
+        add("area", "m2 m²", 1, preferred: "ft²")
+        add("area", "ft2 ft²", 0.09290304, preferred: "m²")
+        add("area", "km2 km²", 1e6, preferred: "ha")
+        add("area", "ha hectare hectares", 1e4, preferred: "km²")
+        add("energy", "j joule joules", 1, preferred: "kJ")
+        add("energy", "kj kilojoule kilojoules", 1000, preferred: "kcal")
+        add("energy", "kcal", 4184, preferred: "kJ")
+        add("energy", "kwh", 3_600_000, preferred: "kJ")
+        add("data", "byte bytes", 1, preferred: "KB")
         for (i, p) in ["k", "m", "g", "t"].enumerated() {
-            add("data", p + "b", pow(1000.0, Double(i + 1)))
-            add("data", p + "ib", pow(1024.0, Double(i + 1)))
+            add("data", p + "b", pow(1000.0, Double(i + 1)), preferred: p.uppercased() + "iB")
+            add("data", p + "ib", pow(1024.0, Double(i + 1)), preferred: p.uppercased() + "B")
         }
+        for (name, key) in [
+            ("fl oz", "floz"), ("fluid ounce", "floz"), ("fluid ounces", "floz"),
+            ("square feet", "ft²"), ("square foot", "ft²"), ("sq ft", "ft²"),
+            ("square meters", "m²"), ("square metres", "m²"), ("sq m", "m²"),
+        ] { map[name] = map[key] }
         return map
     }()
 
@@ -87,15 +96,50 @@ public enum QuickTools {
         case currency(Double, String, String)
     }
 
-    public static func convert(_ input: String) -> Conversion? {
+    // ISO codes and common names share one allowlist. Ambiguous "pounds" stays a weight.
+    private static let currencies: [String: String] = {
+        let groups = [
+            "AUD|a$|australian dollar|australian dollars", "BRL|r$|real|reais",
+            "CAD|c$|canadian dollar|canadian dollars", "CHF|franc|francs|swiss franc|swiss francs",
+            "CNY|yuan|rmb|renminbi", "CZK|kč|koruna", "DKK|danish krone",
+            "EUR|€|euro|euros|אירו|יורו", "GBP|£|sterling|pound sterling|british pound|british pounds",
+            "HKD|hk$", "HUF|forint", "IDR|rupiah", "ILS|₪|nis|shekel|shekels|שח|שקל|שקלים",
+            "INR|₹|rupee|rupees", "ISK|krona", "JPY|¥|￥|yen|japanese yen", "KRW|₩|won", "MXN|mexican peso|mexican pesos",
+            "MYR|ringgit", "NOK|norwegian krone", "NZD|nz$", "PHP|₱", "PLN|zł|zloty", "RON|leu|lei",
+            "SEK|swedish krona", "SGD|s$", "THB|฿|baht", "TRY|₺|lira", "USD|$|us$|dollar|dollars|us dollar|us dollars|דולר|דולרים",
+            "ZAR|rand",
+        ]
+        var map = [String: String]()
+        for group in groups {
+            let names = group.lowercased().split(separator: "|")
+            for name in names { map[String(name)] = names[0].uppercased() }
+        }
+        return map
+    }()
+
+    public static func convert(_ input: String, locale: Locale = .autoupdatingCurrent) -> Conversion? {
         guard input.count <= 128 else { return nil }
-        let parts = input.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        guard (3...4).contains(parts.count), ["in", "to", "→"].contains(parts[parts.count - 2]),
-            let target = parts.last
-        else { return nil }
-        let raw = parts[0].prefix { "0123456789.+-:".contains($0) }
-        let source = parts.count == 4 ? parts[1] : String(parts[0].dropFirst(raw.count))
-        guard !raw.isEmpty, parts.count == 3 || raw.count == parts[0].count else { return nil }
+        let parts = input.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !parts.isEmpty else { return nil }
+        // A trailing "in" means inches. Only treat it as a separator when a target follows.
+        let split = parts.dropLast().lastIndex { ["to", "in", "→"].contains($0) }
+        let quantity = parts.prefix(upTo: split ?? parts.endIndex).joined(separator: " ")
+        guard let start = quantity.firstIndex(where: { $0.isNumber || ".+-".contains($0) }) else { return nil }
+        let prefix = quantity[..<start].trimmingCharacters(in: .whitespaces)
+        let raw = quantity[start...].prefix { "0123456789.+-:".contains($0) }
+        let suffix = quantity[start...].dropFirst(raw.count).trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty, prefix.isEmpty || (suffix.isEmpty && currencies[prefix] != nil) else { return nil }
+        let source = prefix.isEmpty ? suffix : prefix
+        let explicit = split.map { parts[($0 + 1)...].joined(separator: " ") }
+        if let from = currencies[source] {
+            guard let amount = Double(raw), amount.isFinite else { return nil }
+            let target = explicit ?? locale.currency?.identifier.lowercased()
+            guard let target, let to = currencies[target] else { return nil }
+            if from == to { return .result(number(amount) + " " + to) }
+            return .currency(amount, from, to)
+        }
+        guard let label = explicit ?? (source == "min/km" ? "km/h" : units[source]?.preferred) else { return nil }
+        let target = label.lowercased()
         if source == "min/km", let unit = units[target], unit.dimension == "speed" {
             let time = raw.split(separator: ":", omittingEmptySubsequences: false)
             guard time.count == 2, let m = Int(time[0]), m >= 0, m < 10000,
@@ -107,16 +151,9 @@ public enum QuickTools {
         if let from = units[source], let to = units[target], from.dimension == to.dimension {
             let value = (n * from.scale + from.offset - to.offset) / to.scale
             guard value.isFinite else { return nil }
-            return .result(number(value) + " " + target)
+            return .result(number(value) + " " + label)
         }
-        let aliases = ["₪": "ILS", "nis": "ILS", "שח": "ILS", "$": "USD", "€": "EUR", "£": "GBP"]
-        let a = aliases[source] ?? source.uppercased()
-        let b = aliases[target] ?? target.uppercased()
-        let codes =
-            "AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD HUF IDR ILS INR ISK JPY KRW MXN MYR NOK NZD PHP PLN RON SEK SGD THB TRY USD ZAR"
-            .split(separator: " ").map(String.init)
-        guard codes.contains(a), codes.contains(b) else { return nil }
-        return .currency(n, a, b)
+        return nil
     }
 }
 
