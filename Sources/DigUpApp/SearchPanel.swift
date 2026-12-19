@@ -27,7 +27,7 @@ final class SearchPanelController {
     static let fieldHeight: CGFloat = 56
     static let expandedHeight: CGFloat = 480
     static let rowsPerGroup = 6
-    static let typingPause: Duration = .milliseconds(120)
+    static let typingPause: Duration = .milliseconds(230)
     /// It fades in and out, like Spotlight's panel.
     static let fadeIn: TimeInterval = 0.15
     static let fadeOut: TimeInterval = 0.12
@@ -222,6 +222,7 @@ final class SearchPanelController {
         if !code, quickAnswer(typed, generation: current) {
             phase = .meaning
             resizeWindow()
+            if answer?.value != nil { onFinalResults?() }
             return
         }
         apps = code ? [] : shortcuts(typed)
@@ -253,8 +254,6 @@ final class SearchPanelController {
                 onFinalResults?()
                 return
             }
-            engine.prewarm()
-            engine.embedAhead(text, code: code)
             let embedStarted = Date()
             let vector = await engine.embedQuery(text, code: code)
             guard !Task.isCancelled, current == generation else { return }
@@ -305,6 +304,7 @@ final class SearchPanelController {
                     let result = await CurrencyRates.answer(amount, from, to)
                     guard !Task.isCancelled, current == generation else { return }
                     answer = result
+                    onFinalResults?()
                 }
             }
         } else { return false }

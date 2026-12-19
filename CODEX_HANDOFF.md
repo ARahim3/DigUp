@@ -1,0 +1,39 @@
+# DigUp launcher on macOS
+
+Continue on the main branch of ronraisch/DigUp. The goal is a single keyboard launcher with fast local actions and multimodal file retrieval on a 16 GB MacBook Air. Preserve the upstream CLI, media index and search quality. Keep changes on the fork.
+
+## Build and run
+
+Use Apple silicon, macOS 14+, full Xcode 26, git and CMake or uv. Quit any running upstream copy before testing. Both builds use the same bundle identifier and default data directory. To keep tests separate, run from the repository root with a temporary profile and a small folder of disposable sample files.
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+./build.sh
+swift test
+demo="$(mktemp -d)"
+mkdir "$demo/files"
+printf 'A blue sailboat in Haifa' > "$demo/files/sample.txt"
+build.noindex/DigUp.app/Contents/MacOS/DigUp \
+  -defaultsSuite "org.digup.launcher.test.$$" -roots "$demo/files" \
+  -indexDir "$demo/index.noindex" -modelsDir "$demo/models"
+```
+
+For ordinary use run the built app without these launch arguments. A development build is ad-hoc signed by default. Upstream Homebrew and release downloads do not contain this launcher. Review upstream updates manually. The fork does not start Sparkle.
+
+## What changed
+
+- Merged ARahim3/DigUp#58 (9ebe6a73) into dc2651ad. Apps.swift ranks app names and aliases with AppSearch. App discovery is asynchronous at startup and on panel open, throttled to five minutes.
+- SearchPanel.swift routes calculations and conversions locally. Return copies and closes. Command-C copies. QuickTools.swift handles precedence, percent as division by 100, trig in radians, units, pace and keyboard mapping. Use decimal points, explicit operators and US gallons.
+- Launcher.swift loads a fixed Frankfurter daily EUR table on a completed currency query, at most once per 24 hours after success. The query stays local. Dated stale cache is shown on failure. General settings can disable online rates and exact Spotlight names. Settings links use macOS-specific identifiers.
+- Exact filename and folder queries use the local Spotlight index, including locations beyond DigUp folders. Up to six results, two-second timeout. Keyboard correction offers alternate spelling for apps, settings and exact names. Keep original text for semantic queries.
+- No prewarming on panel open. Keyword and metadata work starts after 85 ms. Semantic work waits another 145 ms or 650 ms with app matches. Exact app titles and settings skip inference. Command-O searches in the full window. This trades cold semantic latency for lower resource use. The idle timeout is 60 seconds. First-pass indexing defaults to AC power. Existing explicit preferences and incremental indexing remain intact.
+
+## Verification to continue
+
+The 13 focused AppSearch and QuickTools tests passed in an isolated Swift 6.2 Linux package. AppKit sources passed syntax parsing. Check the latest [CI run](https://github.com/ronraisch/DigUp/actions/workflows/ci.yml) for full build and tests. Run the steps below on a Mac before treating this as a tested daily launcher. No battery savings or latency numbers have been measured yet.
+
+1. Build and launch the test profile. Use Shift-Command-Space before changing any system shortcuts. Confirm fast Return on saf, vsc, כרום, בירםצק and settings keyboard. Verify battery, Wi-Fi and privacy panes on the installed OS. Check app launching when already running and keyboard navigation as later results arrive.
+2. Test sqrt(81)+2^3, 72 kg to lbs, 5:20 min/km to km/h, 100 USD to ILS, cached offline rates and invalid expressions. Verify Return and Command-C. Test rapid edits, Escape and reopening while a request is pending.
+3. Create a uniquely named file and folder outside the sample root in a Spotlight-indexed location. After macOS indexes them, verify exact lookup, opening and Finder reveal. Turn off the General toggle and check they disappear after a fresh query. Verify normal files, images, code mode, Quick Look and the full search window.
+4. Compare upstream dc2651ad and the fork with the same frozen corpus on the same machine. Use Activity Monitor for the app and helpers together. Record idle and peak memory, energy impact over matching idle intervals, actual battery decline over repeated unplugged runs at fixed brightness, and median and p95 time to first result for cold and warm queries. Separate bulk indexing from idle. Check that a calculator or quick launch from cold never starts an encoder and it exits about a minute after semantic use. Never publish raw query logs or filenames.
+5. Once satisfied, disable only Show Spotlight search in System Settings → Keyboard → Keyboard Shortcuts → Spotlight, then assign Command-Space in DigUp → Settings → General. Leave Spotlight indexing enabled. Revert by restoring Shift-Command-Space in DigUp and re-enabling the macOS shortcut.

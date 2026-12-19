@@ -14,7 +14,7 @@ nonisolated struct EngineStatus: Sendable, Equatable {
         case failed(String)
     }
 
-    /// The query encoder: a text-only worker process started when the panel opens.
+    /// The query encoder: a text-only worker process started after the typing pause.
     enum Encoder: Sendable, Equatable {
         case stopped
         case starting
@@ -160,7 +160,7 @@ nonisolated final class Engine: @unchecked Sendable {
     private var encoderIdleExit: DispatchWorkItem?
     private var vectorCache = QueryVectorCache(limit: 256)
 
-    // Any thread, under `lock`: the newest text typed, so embed-ahead requests that went stale are skipped.
+    // Any thread, under `lock`: the newest text typed, so queued requests that went stale are skipped.
     private var newestTyped: String?
 
     // Any thread, under `lock`
@@ -952,37 +952,6 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // MARK: Query encoder
 
-    /// Gets meaning search ready as the panel opens: starts the query encoder (~0.35 s cold) and loads the vectors,
-    /// in parallel, so both are usually done by the time you've typed a few words.
-    func prewarm() {
-        encoderQueue.async { [self] in
-            encoderFailed = false   // opening the panel is a fresh chance
-            if runningEncoder() != nil { scheduleIdleExit() }
-        }
-        searchQueue.async { [self] in
-            guard let searcher, !searcher.vectorsLoaded else { return }
-            let started = Date()
-            do {
-                try searcher.reload()
-                log("engine: \(searcher.vectorCount) vectors loaded in \(ms(since: started))")
-            } catch {
-                log("can't load vectors: \(error)")
-            }
-        }
-    }
-
-    /// Embeds what's typed so far, right away, and caches it. The panel calls this on every keystroke: the GPU stays
-    /// awake (after even 150 ms idle a query takes ~19 ms instead of ~6), and when typing pauses the vector is
-    /// usually ready. Skipped when newer text arrives before its turn.
-    func embedAhead(_ text: String, code: Bool = false) {
-        let key = Self.cacheKey(text, code: code)
-        lock.withLock { newestTyped = key }
-        encoderQueue.async { [self] in
-            guard lock.withLock({ newestTyped }) == key else { return }
-            _ = vector(for: text, code: code)
-        }
-    }
-
     /// A query's vector depends on its prompt: a search of code (`Prompts.codeQuery`) or of everything else.
     private static func cacheKey(_ text: String, code: Bool) -> String { code ? "code\u{0}" + text : text }
 
@@ -990,11 +959,14 @@ nonisolated final class Engine: @unchecked Sendable {
     /// text that's no longer the newest typed: its results would be thrown away.
     func embedQuery(_ text: String, code: Bool = false) async -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
+        lock.withLock { newestTyped = key }
         return await withCheckedContinuation { continuation in
             encoderQueue.async { [self] in
                 if vectorCache[key] == nil, let newest = lock.withLock({ newestTyped }), newest != key {
                     return continuation.resume(returning: nil)
                 }
+                // Searcher loads just the active index on the first real vector query.
+                encoderFailed = false
                 continuation.resume(returning: vector(for: text, code: code))
             }
         }
@@ -1002,7 +974,7 @@ nonisolated final class Engine: @unchecked Sendable {
 
     private func vector(for text: String, code: Bool) -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
-        if let cached = vectorCache[key] { return cached }
+        if let cached = vectorCache[key] { scheduleIdleExit(); return cached }
         guard let worker = runningEncoder() else { return nil }
         defer { scheduleIdleExit() }
         do {
@@ -1046,7 +1018,7 @@ nonisolated final class Engine: @unchecked Sendable {
     }
 
     /// The encoder exits after `encoderIdleSeconds` without a query (its ~0.25 GB goes back to the system), and the
-    /// vectors go with it; keyword search keeps working, and the next panel open brings both back.
+    /// vectors go with it; keyword search keeps working, and the next semantic query brings both back.
     private func scheduleIdleExit() {
         encoderIdleExit?.cancel()
         let exit = DispatchWorkItem { [self] in

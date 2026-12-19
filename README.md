@@ -1,3 +1,15 @@
+# DigUp launcher fork for Mac
+
+**[Build, run and test this fork](CODEX_HANDOFF.md)** · [CI](https://github.com/ronraisch/DigUp/actions/workflows/ci.yml)
+
+Use `./build.sh` on your Mac. This fork adds apps, calculations, unit and currency conversion, exact Spotlight names, System Settings and Hebrew/English layout recovery to the hotkey panel. Try `vsc`, `sqrt(512)`, `72 kg to lbs`, `100 USD to ILS` or `settings battery`. Return opens a result or copies an answer.
+
+The download links, installation instructions and update behavior **below** describe upstream DigUp. Those binaries lack the fork features. This build uses manual updates and optionally downloads a fixed daily currency table from Frankfurter on demand. Disable rates or system-wide name lookup in General settings.
+
+---
+
+## Upstream project
+
 <p align="center"><img src="docs/logo.png" width="96" alt=""></p>
 
 <h1 align="center">DigUp</h1>
@@ -188,7 +200,7 @@ Tools, switch to Xcode first (`sudo xcode-select -s /Applications/Xcode.app`): t
 macros the build needs.
 
 ```sh
-git clone https://github.com/ARahim3/DigUp && cd DigUp
+git clone https://github.com/ronraisch/DigUp && cd DigUp
 scripts/build-llama.sh            # llama.cpp at a pinned tag, with a one-line patch (a few minutes)
 swift build -c release && swift test
 ./build.sh                        # → build.noindex/DigUp.app
