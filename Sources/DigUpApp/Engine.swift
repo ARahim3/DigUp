@@ -222,7 +222,12 @@ nonisolated final class Engine: @unchecked Sendable {
                 update { $0.activity = .failed("Can't open the index") }
                 return
             }
-            indexQueue.async { [self] in startHelper() }
+            indexQueue.async { [self] in
+                // Counting vectors scans the segments table. Keep its connection off
+                // the search queue and publish before the helper can send newer counts.
+                if let counts = try? IndexStore(directory: indexDirectory).counts() { apply(counts) }
+                startHelper()
+            }
         }
         watchQueue.async { [self] in
             startWatching()
@@ -322,12 +327,11 @@ nonisolated final class Engine: @unchecked Sendable {
     private func openSearcher() -> Bool {
         let started = Date()
         do {
-            // Keyword search only until the panel opens: the vectors load then, and leave with the query encoder.
+            // Load vectors only on a semantic request. They leave with the query encoder.
             let store = try IndexStore(directory: indexDirectory)
             let searcher = try Searcher(store: store, loadVectors: false)
             self.searcher = searcher
             searchStore = store
-            if let counts = try? store.counts() { apply(counts) }
             log("engine: searcher ready in \(ms(since: started))")
             if hasCode { openCodeSearcher() }
             returnFreedMemory()

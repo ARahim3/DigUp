@@ -134,7 +134,7 @@ public final class Searcher {
         // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
         let terms = Self.terms(text)
         let identifier = isCode ? CodeLookup.identifier(text) : nil
-        var words: [(file: Int64, segment: Int64, snippet: String?)] = []
+        var words: [(file: Int64, segment: Int64)] = []
         var coverage: [Int64: Double] = [:]   // share of the query's words found anywhere in the file
         var patterns = identifier.map { [CodeLookup.phrase($0)] } ?? Self.patterns(terms, prefixLast: prefixLast)
         // A word that's in no file as typed matches as the start of longer words, as the last word does while it's
@@ -150,15 +150,13 @@ public final class Searcher {
         if !patterns.isEmpty {
             var seen = Set<Int64>()
             try store.db.query("""
-                SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts
+                SELECT s.file, s.id FROM fts
                 JOIN segments s ON s.id = fts.rowid
                 WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
                 """, [.text(patterns.joined(separator: " OR "))]) { row in
                 let file = row.int(0)
                 guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
-                let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: terms) } ?? row.text(2)
-                words.append((file, row.int(1), snippet))
+                words.append((file, row.int(1)))
             }
             if patterns.count == 1 {
                 // Every ranked file already matched the only pattern, including prefix and code lookups.
@@ -192,9 +190,25 @@ public final class Searcher {
 
         let wordRank = Dictionary(words.enumerated().map { ($0.element.file, ($0.offset + 1, $0.element)) },
                                   uniquingKeysWith: { first, _ in first })
+        let ranked = scored.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }.prefix(limit)
+        // FTS5 tokenizes the body again to highlight a snippet. Do that only for
+        // the best keyword passage of each finalist, including possible OCR fallbacks.
+        let ids = ranked.compactMap { wordRank[$0.key]?.1.segment }
+        var snippets: [Int64: String] = [:]
+        if !ids.isEmpty {
+            // Unary + keeps SQLite from driving the FTS cursor by rowid. Otherwise
+            // each finalist can trigger a new expansion of the same broad prefix.
+            let rows = ids.map { String($0) }.joined(separator: ",")
+            try store.db.query("""
+                SELECT rowid, snippet(fts, 1, '«', '»', '…', 12), original FROM fts
+                WHERE fts MATCH ? AND +rowid IN (\(rows))
+                """, [.text(patterns.joined(separator: " OR "))]) { row in
+                // Quote normalized text as originally written, including diacritics.
+                snippets[row.int(0)] = row.text(2).flatMap { SearchText.snippet($0, terms: terms) } ?? row.text(1)
+            }
+        }
         var hits: [SearchHit] = []
-        for (file, score) in scored.sorted(by: { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) })
-            .prefix(limit) {
+        for (file, score) in ranked {
             let rank = hits.count
             let semantic = best[file]
             let keyword = wordRank[file]
@@ -230,10 +244,10 @@ public final class Searcher {
             // Quote the matched words only when they come from the segment we point at, so a PDF hit on page 5
             // never shows page 2's words. A segment with no place and no text of its own (a screenshot's image
             // vector) can borrow them from its file's OCR text, which describes the same picture.
-            var snippet = keyword.flatMap { $0.1.segment == segmentID ? $0.1.snippet : nil }
+            var snippet = keyword.flatMap { $0.1.segment == segmentID ? snippets[segmentID] : nil }
                 .flatMap { $0.contains("«") ? excerpt($0, limit: 400) : nil }
             if snippet == nil, storedExcerpt == nil, loc == nil, let match = keyword?.1,
-               let text = match.snippet, text.contains("«") {
+               let text = snippets[match.segment], text.contains("«") {
                 var matchedKind: String?
                 try store.db.query("SELECT kind FROM segments WHERE id = ?", [.int(match.segment)]) {
                     matchedKind = $0.text(0)
