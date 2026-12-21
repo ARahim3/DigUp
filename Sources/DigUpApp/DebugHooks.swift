@@ -11,6 +11,7 @@ import SwiftUI
 ///     -debugQuery "<text>"    open the panel and search for <text>, as if it had been typed ("": the empty panel)
 ///     -debugBenchmark "a|b"   with -debugQuery, submit complete queries and log panel result timings.
 ///                             Use synthetic terms only. Like -debugType, the search log includes the queries.
+///     -debugBenchmarkGap 65   seconds between queries to exercise encoder idle exit
 ///     -debugSnapshot <png>    once the final results and their pictures are showing, draw the panel into <png>
 ///     -debugKeys "down,space,esc,cmd+c"   then press these keys (posted through the app's own event queue, so
 ///                             no Accessibility permission is needed) and log what each one did. ⌘C goes to a
@@ -193,7 +194,8 @@ enum DebugHooks {
         panel.query = ""
         panel.onFinalResults = {
             panel.onFinalResults = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            let gap = UserDefaults.standard.double(forKey: "debugBenchmarkGap")
+            DispatchQueue.main.asyncAfter(deadline: .now() + (queries.count > 1 && gap > 0 ? gap : 0.1)) {
                 benchmark(queries.dropFirst(), panel)
             }
         }

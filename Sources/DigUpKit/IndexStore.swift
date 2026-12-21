@@ -492,6 +492,15 @@ public final class IndexStore {
         public var left = 0
     }
 
+    /// Optional and compatible with older readers. The expression stores only a
+    /// presence bit, never a copy of a vector. IDs within each group are ordered
+    /// for Searcher.reload, and kind covers the unscoped startup counts.
+    public func prepareVectorLookup() throws {
+        try db.execute("""
+            CREATE INDEX IF NOT EXISTS segments_has_vector ON segments((vec IS NOT NULL), id, kind)
+            """)
+    }
+
     public func counts() throws -> Counts {
         var counts = Counts()
         try db.query("SELECT kind, state, COUNT(*) FROM files WHERE 1\(scopeSQL) GROUP BY kind, state", scopeValues) {
@@ -499,7 +508,7 @@ public final class IndexStore {
         }
         (counts.unfinished, counts.left) = try unfinishedCount()
         let inScope = scope == nil ? "" : " AND file IN (SELECT id FROM files WHERE 1\(scopeSQL))"
-        try db.query("SELECT COUNT(*), COUNT(vec) FROM segments WHERE kind != 'name'\(inScope)", scopeValues) {
+        try db.query("SELECT COUNT(*), COALESCE(SUM(vec IS NOT NULL), 0) FROM segments WHERE kind != 'name'\(inScope)", scopeValues) {
             counts.segments = Int($0.int(0))
             counts.vectors = Int($0.int(1))
         }

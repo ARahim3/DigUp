@@ -225,7 +225,11 @@ nonisolated final class Engine: @unchecked Sendable {
             indexQueue.async { [self] in
                 // Counting vectors scans the segments table. Keep its connection off
                 // the search queue and publish before the helper can send newer counts.
-                if let counts = try? IndexStore(directory: indexDirectory).counts() { apply(counts) }
+                if let store = try? IndexStore(directory: indexDirectory) {
+                    do { try store.prepareVectorLookup() }
+                    catch { log("engine: vector lookup unavailable: \(error)") }
+                    if let counts = try? store.counts() { apply(counts) }
+                }
                 startHelper()
             }
         }
@@ -874,8 +878,10 @@ nonisolated final class Engine: @unchecked Sendable {
     func search(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
                 limit: Int = 40, code: Bool = false) async -> [SearchHit] {
         if code { return await searchCode(text, vector: vector, prefixLast: prefixLast, limit: limit) }
+        let submitted = Date()
         return await withCheckedContinuation { continuation in
             searchQueue.async { [self] in
+                let began = Date()
                 var values = vector?.values
                 if let vector, let indexed = searcher?.vectorSource, indexed != vector.source {
                     if !warnedAboutSource {
@@ -886,6 +892,7 @@ nonisolated final class Engine: @unchecked Sendable {
                 }
                 let hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
                                                  prefixLast: prefixLast)
+                let ranked = Date()
                 // Only files that are searched (`FolderSelection`'s rule, as the crawler walks them) and of types not
                 // skipped: a removed folder's rows (or a newly skipped type's) can outlive it until a helper syncs
                 // (indexing was paused, or the app quit first).
@@ -893,11 +900,16 @@ nonisolated final class Engine: @unchecked Sendable {
                     (self.roots, self.excluded, Set(self.excludedTypes))
                 }
                 let folders = chosen.map(\.path), skipped = excluded.map(\.path)
-                continuation.resume(returning: (hits ?? []).filter { hit in
+                let visible = (hits ?? []).filter { hit in
                     FolderSelection.isSearched(hit.path, folders: folders, skipped: skipped)
                         && !types.contains((hit.path as NSString).pathExtension.lowercased())
                         && FileManager.default.fileExists(atPath: hit.path)
-                })
+                }
+                if Date().timeIntervalSince(submitted) > 0.2 {
+                    log("slow search: queued \(ms(since: submitted, until: began)), "
+                        + "ranked \(ms(since: began, until: ranked)), filtered \(ms(since: ranked))")
+                }
+                continuation.resume(returning: visible)
             }
         }
     }
@@ -1042,7 +1054,11 @@ nonisolated final class Engine: @unchecked Sendable {
         // index while the helper starts, on the same queue as keyword reads.
         searchQueue.async { [self] in
             guard let active = code ? codeSearcher : searcher, !active.vectorsLoaded else { return }
-            do { try active.reload() }
+            let started = Date()
+            do {
+                try active.reload()
+                log("engine: loaded \(active.vectorCount) vectors in \(ms(since: started))")
+            }
             catch { log("can't load vectors: \(error)") }
         }
         update { $0.encoder = .starting }
@@ -1072,9 +1088,14 @@ nonisolated final class Engine: @unchecked Sendable {
     private func scheduleIdleExit() {
         encoderIdleExit?.cancel()
         let exit = DispatchWorkItem { [self] in
-            guard encoder != nil else { return }
+            guard encoder != nil else {
+                // A post-idle cache hit reloads the search matrix without a worker.
+                releaseSearchVectors()
+                encoderIdleExit = nil
+                return
+            }
             log("encoder: idle for \(Int(encoderIdleSeconds)) s, stopping")
-            stopEncoder()
+            stopEncoder(keepRecent: true)
         }
         encoderIdleExit = exit
         encoderQueue.asyncAfter(deadline: .now() + encoderIdleSeconds, execute: exit)
@@ -1088,11 +1109,13 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func stopEncoder() {
+    private func stopEncoder(keepRecent: Bool = false) {
         releaseSearchVectors()
         encoder?.close()
         encoder = nil
-        vectorCache.removeAll()
+        // A few recent query embeddings cost ~48 KiB. Always rerun ranking on
+        // the live index. Worker failures discard the entire cache.
+        vectorCache.trim(to: keepRecent ? 16 : 0)
         encoderIdleExit?.cancel()
         encoderIdleExit = nil
         update { $0.encoder = .stopped }
@@ -1118,9 +1141,11 @@ nonisolated struct QueryVectorCache {
         }
     }
 
-    mutating func removeAll() {
-        vectors = [:]
-        order = []
+    mutating func trim(to count: Int) {
+        guard order.count > count else { return }
+        let discard = order.count - count
+        for key in order.prefix(discard) { vectors[key] = nil }
+        order.removeFirst(discard)
     }
 }
 

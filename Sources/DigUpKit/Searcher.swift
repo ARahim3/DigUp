@@ -58,8 +58,10 @@ public final class Searcher {
     public func reload() throws {
         releaseVectors()
         try reloadFiles()
+        // Equality lets SQLite seek directly into the optional expression index.
+        // Without it these predicates still work on an unmodified store.
         var rows = 0
-        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL") { rows = Int($0.int(0)) }
+        try store.db.query("SELECT COUNT(*) FROM segments WHERE (vec IS NOT NULL) = 1") { rows = Int($0.int(0)) }
         guard let matrix = VectorStorage(rows: rows) else {
             vectorsLoaded = true   // nothing to load
             return
@@ -68,7 +70,7 @@ public final class Searcher {
         let steps = IndexOptions()
         try store.db.query("""
             SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, CAST(json_extract(f.info, '$.pages') AS INTEGER)
-            FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL ORDER BY s.id
+            FROM segments s JOIN files f ON f.id = s.file WHERE (s.vec IS NOT NULL) = 1 ORDER BY s.id
             """) { row in
             guard rowFile.count < rows,
                   row.copyBlob(3, to: matrix.halves + rowFile.count * Vectors.dimension, bytes: rowBytes)

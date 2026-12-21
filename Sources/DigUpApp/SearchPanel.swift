@@ -264,7 +264,7 @@ final class SearchPanelController {
             guard !Task.isCancelled, current == generation else { return }
             // Short prefixes and partially typed calculations are often quick actions.
             let tentative = typed.count < 3 || typed.first?.isNumber == true
-            let pause: Duration = tentative ? Self.typingPause : .milliseconds(encoder == .ready ? 20 : 65)
+            let pause: Duration = tentative ? Self.typingPause : .milliseconds(20)
             try? await Task.sleep(until: edited + pause, clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             // On login an app title can arrive before the first scan has published any names.
