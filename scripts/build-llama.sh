@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds llama.cpp (MIT), the embedding runtime: the pinned build tag plus scripts/llama.cpp-no-logits.patch, as static
+# Builds llama.cpp (MIT), the embedding runtime: the pinned build tag plus the logits and startup patches, as static
 # libraries combined into Vendor/llama/lib/libllamacpp.a, with the headers in Vendor/llama/include (all out of git).
 # Metal shaders are embedded and compiled on first use, so no Metal toolchain is needed. CMake comes from PATH, or from
 # a venv in Vendor/ (needs uv). Does nothing when that build is already there; build.sh runs it every time.
@@ -15,13 +15,13 @@ COMMIT=4d756bc72bf00a4aacf410ae15a2d315f3db400d   # TAG's commit: a tag can be m
 # A new TAG ships only if `swift test` passes: ReferenceVectorTests checks it makes the same vectors, so every index is
 # kept. If it fails, keep this TAG, or bump LlamaEmbedder.vectorVersion and write the reference vectors again
 # (DIGUP_WRITE_REFERENCE=1 swift test --filter ReferenceVectorTests): every index then embeds again.
-PATCH=scripts/llama.cpp-no-logits.patch
+PATCHES=(scripts/llama.cpp-no-logits.patch scripts/llama.cpp-startup.patch)
 SOURCE="${LLAMA_SOURCE:-Vendor/llama.cpp}"
 BUILD="${LLAMA_BUILD:-Vendor/llama-build}"
 OUT=Vendor/llama
 OS=$(uname -s)
 if [[ $OS == Darwin ]]; then
-  FLAVOR=metal
+  FLAVOR=metal-noomp
 elif command -v "${CUDACXX:-nvcc}" > /dev/null; then
   FLAVOR=cuda
 elif command -v glslc > /dev/null; then
@@ -29,7 +29,7 @@ elif command -v glslc > /dev/null; then
 else
   FLAVOR=cpu
 fi
-STAMP="$TAG $(shasum -a 256 "$PATCH" 2>/dev/null | cut -c1-12 || sha256sum "$PATCH" | cut -c1-12) $FLAVOR"
+STAMP="$TAG $(cat "${PATCHES[@]}" | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-12) $FLAVOR"
 if [[ ( -f "$OUT/lib/libllamacpp.a" || -f "$OUT/lib/libllama.so" || -f "$OUT/lib/llama.dll" ) \
       && "$(cat "$OUT/BUILD" 2>/dev/null)" == "$STAMP" ]]; then
   exit 0
@@ -50,14 +50,15 @@ if [[ "$(git -C "$SOURCE" rev-parse HEAD)" != "$COMMIT" ]]; then
   echo "llama.cpp's $TAG isn't commit $COMMIT here: not building it" >&2
   exit 1
 fi
-# Without the patch, every input token costs 1 MiB of logits that an embedding model never produces (262k vocabulary).
-# Its path is absolute: git -C reads a relative one from the source folder, which LLAMA_SOURCE can put anywhere.
-if git -C "$SOURCE" apply --check "$PWD/$PATCH" 2>/dev/null; then
-  git -C "$SOURCE" apply "$PWD/$PATCH"
-elif ! git -C "$SOURCE" apply --reverse --check "$PWD/$PATCH" 2>/dev/null; then
-  echo "$PATCH doesn't apply to $SOURCE, and isn't applied already: not building it" >&2
-  exit 1
-fi
+# Apply separately so existing checkouts with the logits patch can be upgraded in place.
+for patch in "${PATCHES[@]}"; do
+  if git -C "$SOURCE" apply --check "$PWD/$patch" 2>/dev/null; then
+    git -C "$SOURCE" apply "$PWD/$patch"
+  elif ! git -C "$SOURCE" apply --reverse --check "$PWD/$patch" 2>/dev/null; then
+    echo "$patch doesn't apply to $SOURCE, and isn't applied already: not building it" >&2
+    exit 1
+  fi
+done
 
 if ! command -v cmake > /dev/null; then
   if [[ ! -x Vendor/cmake-venv/bin/cmake ]]; then
@@ -68,9 +69,15 @@ if ! command -v cmake > /dev/null; then
 fi
 if [[ $OS == Darwin ]]; then
   GENERATOR=$(command -v ninja > /dev/null && echo Ninja || echo "Unix Makefiles")
+  # Older standalone Command Line Tools sometimes omit the SDK's libc++ headers from the search path.
+  sdk="$(xcrun --show-sdk-path)"
+  if ! echo '#include <array>' | xcrun clang++ -isysroot "$sdk" -x c++ -fsyntax-only - 2>/dev/null; then
+    export CPLUS_INCLUDE_PATH="$sdk/usr/include/c++/v1${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+  fi
+  # Keep the static Metal helper independent of any Homebrew OpenMP installation.
   # Only the libraries: no tools, no server, nothing downloaded at build time.
   cmake -S "$SOURCE" -B "$BUILD" -G "$GENERATOR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_MTMD=ON \
+    -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_OPENMP=OFF -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF > /dev/null
   cmake --build "$BUILD" --config Release -j "$(sysctl -n hw.ncpu)" --target llama mtmd > /dev/null

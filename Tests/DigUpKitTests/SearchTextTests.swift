@@ -52,6 +52,27 @@ import Testing
         #expect(try searcher.search("কলকাতা", queryVector: nil).isEmpty)
     }
 
+    @Test func highlightsFollowRankedFilesAfterDeduplication() throws {
+        let store = try IndexStore(directory: folder)
+        for i in 1...5 {
+            let file = try store.insert(Candidate(path: "/notes/\(i).txt", kind: .doc, size: 1, mtime: 1,
+                                                  inode: UInt64(i), device: 1))
+            for page in 1...8 {
+                try store.addSegment(file: file, kind: .chunk, modality: .text, loc: Double(page),
+                                     text: "Meeting notes for file \(i) page \(page)")
+            }
+        }
+        let searcher = try Searcher(store: store, loadVectors: false)
+        let hits = try searcher.search("meeting not", queryVector: nil, limit: 2, prefixLast: true)
+        #expect(hits.count == 2)
+        #expect(Set(hits.map(\.path)).count == 2)
+        for hit in hits {
+            let number = URL(fileURLWithPath: hit.path).deletingPathExtension().lastPathComponent
+            #expect(hit.excerpt?.contains("«Meeting» «notes» for file \(number) page \(Int(hit.loc ?? 0))") == true)
+        }
+        #expect(try searcher.search("meeting", queryVector: nil, limit: 0).isEmpty)
+    }
+
     @Test func aWordInNoFileIsFoundAtTheStartOfLongerOnes() throws {
         let store = try IndexStore(directory: folder)
         func add(_ path: String, _ text: String, kind: FileKind = .doc, segment: SegmentKind = .chunk) throws {

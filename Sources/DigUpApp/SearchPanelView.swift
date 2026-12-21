@@ -30,7 +30,7 @@ struct SearchPanelView: View {
                 .font(.system(size: controller.isCode ? 17 : 20, weight: .semibold))
                 .foregroundStyle(Brand.gradient)
                 .frame(width: 24)
-                .help(controller.isCode ? "Searching your code" : "")
+                .help("Drag to move the panel. Double-click to reset its position.")
             // With code search on, one example is code's: nothing else in the panel shows "code:".
             SearchField(text: $controller.query, fontSize: 22,
                         placeholder: controller.model.hasCode
@@ -56,7 +56,19 @@ struct SearchPanelView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if controller.phase == .codeHint || controller.phase == .codeOff {
+        if let answer = controller.answer {
+            VStack(spacing: 6) {
+                if let value = answer.value {
+                    Button(value) { controller.openSelected() }
+                        .font(.system(size: 28, weight: .medium).monospacedDigit())
+                        .buttonStyle(.plain)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                }
+                Text(answer.detail).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if controller.phase == .codeHint || controller.phase == .codeOff {
             CodeHint(controller: controller)
         } else if controller.results.isEmpty {
             VStack(spacing: 8) {
@@ -119,6 +131,7 @@ struct SearchPanelView: View {
     /// The keys, saying where ↩ and Space go for a page or moment: "↩ Open at 0:06   ␣ Quick Look at 0:06", and for
     /// code, at which line: "↩ Open in Zed at line 12".
     private var keysText: String {
+        if let answer = controller.answer { return answer.value == nil ? "" : "↩ Copy and close   ⌘C Copy" }
         let row = controller.selectedRow
         if let row, row.kind == .code {
             let line = row.segment == .lines ? " at line \(row.codeLine)" : ""
@@ -130,6 +143,7 @@ struct SearchPanelView: View {
 
     private var statusText: String {
         if let note = controller.note { return note }
+        if controller.answer != nil { return "Quick answer" }
         switch controller.phase {
         case .words:
             return controller.encoder == .starting ? "Matching words; meaning search is warming up…" : "Matching words…"
@@ -238,7 +252,8 @@ private struct PanelRow: View {
     var body: some View {
         HStack(spacing: 10) {
             // Code's thumbnail would be a page of tiny text: its file type's icon says more.
-            ThumbnailView(url: row.url, side: 36, iconOnly: row.kind == .code)
+            // So is an app's: its icon.
+            ThumbnailView(url: row.iconURL, side: 36, iconOnly: row.kind == .code || row.isApp || row.isLocalName)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(row.title)
@@ -268,7 +283,7 @@ private struct PanelRow: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
             .fill(selected ? Color.accentColor.opacity(0.24) : Color.clear))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(row.kind.title), \(row.name), \(row.reason)")
+        .accessibilityLabel("\(row.kindTitle), \(row.name), \(row.reason)")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -9,6 +9,9 @@ import SwiftUI
 ///                             snapshot runs don't take the keyboard from whoever is at the Mac (no key tests then)
 ///     -debugMenu YES          log the menu once the index is open, then run Pause and Resume and log it again
 ///     -debugQuery "<text>"    open the panel and search for <text>, as if it had been typed ("": the empty panel)
+///     -debugBenchmark "a|b"   with -debugQuery, submit complete queries and log panel result timings.
+///                             Use synthetic terms only. Like -debugType, the search log includes the queries.
+///     -debugBenchmarkGap 65   seconds between queries to exercise encoder idle exit
 ///     -debugSnapshot <png>    once the final results and their pictures are showing, draw the panel into <png>
 ///     -debugKeys "down,space,esc,cmd+c"   then press these keys (posted through the app's own event queue, so
 ///                             no Accessibility permission is needed) and log what each one did. ⌘C goes to a
@@ -166,12 +169,37 @@ enum DebugHooks {
         }
         if let text = defaults.string(forKey: "debugQuery") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                if let series = defaults.string(forKey: "debugBenchmark"), !series.isEmpty {
+                    let panel = app.panel!
+                    panel.show()
+                    benchmark(series.split(separator: "|")[...], panel)
+                    return
+                }
                 searchInPanel(text, app, snapshot: snapshotPath()) {
                     if AppController.offscreen { app.panel.hide() }   // as Esc would: its pictures are dropped
                     if defaults.bool(forKey: "debugQuit") { NSApp.terminate(nil) }
                 }
             }
         }
+    }
+
+    /// Run complete queries without synthetic key events. Record result readiness, excluding display time.
+    private static func benchmark(_ queries: ArraySlice<Substring>, _ panel: SearchPanelController) {
+        guard let next = queries.first else {
+            panel.hide()
+            log("benchmark: done")
+            if UserDefaults.standard.bool(forKey: "debugQuit") { NSApp.terminate(nil) }
+            return
+        }
+        panel.query = ""
+        panel.onFinalResults = {
+            panel.onFinalResults = nil
+            let gap = UserDefaults.standard.double(forKey: "debugBenchmarkGap")
+            DispatchQueue.main.asyncAfter(deadline: .now() + (queries.count > 1 && gap > 0 ? gap : 0.1)) {
+                benchmark(queries.dropFirst(), panel)
+            }
+        }
+        panel.query = String(next)
     }
 
     private static func snapshotPath(_ suffix: String? = nil) -> URL? {
@@ -571,11 +599,13 @@ enum DebugHooks {
         let ids = panel.rowIDs
         let index = ids.firstIndex { $0 == panel.selection }.map { "\($0 + 1)" } ?? "-"
         let copied = panel.pasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL
+        let answerCopied = panel.answer?.value.map { panel.pasteboard.string(forType: .string) == $0 } ?? false
         let selected = panel.selection == SearchPanelController.weakerToggle ? "the weaker-matches fold"
             : panel.selectedRow?.name ?? "none"
         return "row \(index) of \(ids.count) (\(selected)) · weaker \(panel.showWeaker ? "shown" : "folded") · "
             + "query \"\(panel.query)\" · panel \(panel.isVisible ? "open" : "hidden") · "
             + "Quick Look \(panel.isPreviewing ? "open" : "closed")"
+            + (answerCopied ? " · answer copied" : "")
             + (copied.map { " · pasteboard: \($0.lastPathComponent)" } ?? "")
     }
 
@@ -653,6 +683,7 @@ enum DebugHooks {
 
     private static func keyEvent(_ name: String, window: Int) -> NSEvent? {
         let table: [String: (UInt16, String, NSEvent.ModifierFlags)] = [
+            "cmd+return": (36, "\r", .command),
             "down": (125, "\u{F701}", []), "up": (126, "\u{F700}", []), "space": (49, " ", []),
             "esc": (53, "\u{1B}", []), "return": (36, "\r", []), "cmd+c": (8, "c", .command),
             "cmd+y": (16, "y", .command), "left": (123, "\u{F702}", []), "right": (124, "\u{F703}", []),

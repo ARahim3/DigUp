@@ -19,6 +19,35 @@ import WinSDK
         Candidate(path: path, kind: .image, size: 10, mtime: 1, inode: inode, device: 1)
     }
 
+    @Test func vectorLookupPreservesRankAndTracksChanges() throws {
+        let store = try IndexStore(directory: folder)
+        let a = try store.insert(file("/one/a.png", inode: 1))
+        let b = try store.insert(file("/two/b.png", inode: 2))
+        let v = [Float](repeating: 0.03125, count: Vectors.dimension)
+        try store.addSegment(file: a, kind: .chunk, modality: .text, text: "morning", vector: v)
+        try store.addSegment(file: b, kind: .chunk, modality: .text, text: "morning")
+        let searcher = try Searcher(store: store)
+        let before = try searcher.search("morning", queryVector: v)
+        try store.prepareVectorLookup()
+        try store.prepareVectorLookup()
+        searcher.releaseVectors()
+        let after = try searcher.search("morning", queryVector: v)
+        #expect(before.map(\.segmentID) == after.map(\.segmentID))
+        #expect(before.map(\.score) == after.map(\.score))
+        #expect(searcher.vectorCount == 1)
+        #expect(try store.counts().segments == 2)
+        #expect(try store.counts().vectors == 1)
+        try store.addSegment(file: b, kind: .chunk, modality: .text, vector: v)
+        try searcher.reload()
+        #expect(searcher.vectorCount == 2)
+        store.scope = ["/two"]
+        #expect(try store.counts().vectors == 1)
+        try store.delete(b)
+        #expect(try store.counts().vectors == 0)
+        try searcher.reload()
+        #expect(searcher.vectorCount == 1)
+    }
+
     @Test func anInnerTransactionsFailureLeavesTheOuterOne() throws {
         struct Oops: Error {}
         let store = try IndexStore(directory: folder)

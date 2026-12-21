@@ -39,7 +39,7 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
 
     /// "Check for Updates…" and the waiting update's menu item: Sparkle's window, in front.
     func checkNow() {
-        controller.checkForUpdates(nil)
+        NSWorkspace.shared.open(URL(string: "https://github.com/ronraisch/DigUp/commits/main/")!)
     }
 
     /// A check in the background, as the daily one (for `-debugUpdateCheck`).

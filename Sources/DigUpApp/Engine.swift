@@ -14,7 +14,7 @@ nonisolated struct EngineStatus: Sendable, Equatable {
         case failed(String)
     }
 
-    /// The query encoder: a text-only worker process started when the panel opens.
+    /// The query encoder: a text-only worker process started after the typing pause.
     enum Encoder: Sendable, Equatable {
         case stopped
         case starting
@@ -125,6 +125,10 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // watchQueue only
     private var watcher: FolderWatcher?
+    // Names only, never contents. Bounded even during a bulk copy. Owned by watchQueue.
+    private var recentPaths: [String] = []
+    private var recentSearch: (FilenameMatches, @MainActor @Sendable ([String]) -> Void)?
+
     /// The chosen folders and the skipped ones as the watcher reports paths (real paths too: /private/var for /var).
     private var watchedRoots: [String] = []
     private var watchedSkips: [String] = []
@@ -160,7 +164,7 @@ nonisolated final class Engine: @unchecked Sendable {
     private var encoderIdleExit: DispatchWorkItem?
     private var vectorCache = QueryVectorCache(limit: 256)
 
-    // Any thread, under `lock`: the newest text typed, so embed-ahead requests that went stale are skipped.
+    // Any thread, under `lock`: the newest text typed, so queued requests that went stale are skipped.
     private var newestTyped: String?
 
     // Any thread, under `lock`
@@ -218,7 +222,16 @@ nonisolated final class Engine: @unchecked Sendable {
                 update { $0.activity = .failed("Can't open the index") }
                 return
             }
-            indexQueue.async { [self] in startHelper() }
+            indexQueue.async { [self] in
+                // Counting vectors scans the segments table. Keep its connection off
+                // the search queue and publish before the helper can send newer counts.
+                if let store = try? IndexStore(directory: indexDirectory) {
+                    do { try store.prepareVectorLookup() }
+                    catch { log("engine: vector lookup unavailable: \(error)") }
+                    if let counts = try? store.counts() { apply(counts) }
+                }
+                startHelper()
+            }
         }
         watchQueue.async { [self] in
             startWatching()
@@ -318,12 +331,11 @@ nonisolated final class Engine: @unchecked Sendable {
     private func openSearcher() -> Bool {
         let started = Date()
         do {
-            // Keyword search only until the panel opens: the vectors load then, and leave with the query encoder.
+            // Load vectors only on a semantic request. They leave with the query encoder.
             let store = try IndexStore(directory: indexDirectory)
             let searcher = try Searcher(store: store, loadVectors: false)
             self.searcher = searcher
             searchStore = store
-            if let counts = try? store.counts() { apply(counts) }
             log("engine: searcher ready in \(ms(since: started))")
             if hasCode { openCodeSearcher() }
             returnFreedMemory()
@@ -397,6 +409,8 @@ nonisolated final class Engine: @unchecked Sendable {
     /// Watches the chosen folders that are there (a missing one is picked up when a drive connects).
     private func startWatching() {
         watcher = nil
+        recentPaths.removeAll()
+        publishRecent()
         let (roots, excluded) = lock.withLock { (self.roots, self.excluded) }
         let present = roots.filter(AppSettings.isFolder)
         func spellings(_ folders: [URL]) -> [String] {
@@ -464,9 +478,21 @@ nonisolated final class Engine: @unchecked Sendable {
     private func foldersChanged(_ changes: [FolderWatcher.Change]) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let types = Set(lock.withLock { excludedTypes })
-        let paths = changes.filter { change in
+        let visible = changes.filter { change in
             watchedRoots.contains { Rules.isWalked(change.path, root: $0, home: home, excluded: watchedSkips) }
-                && Rules.changeMayMatter(change.path, isFolder: change.isFolder, excludedExtensions: types)
+                && (change.isFolder || !types.contains((change.path as NSString).pathExtension.lowercased()))
+        }
+        if !AppSettings.searchNames {
+            recentPaths.removeAll()
+            recentSearch = nil
+        } else if !visible.isEmpty {
+            var seen = Set<String>()
+            recentPaths = (visible.suffix(256).reversed().map(\.path) + recentPaths)
+                .filter { seen.insert($0).inserted }.prefix(256).map { $0 }
+            publishRecent()
+        }
+        let paths = visible.filter {
+            Rules.changeMayMatter($0.path, isFolder: $0.isFolder, excludedExtensions: types)
         }.map(\.path)
         guard !paths.isEmpty else { return }
         log("watch: \(paths.count) changed (\((paths.first as NSString?)?.lastPathComponent ?? ""))")
@@ -476,6 +502,24 @@ nonisolated final class Engine: @unchecked Sendable {
         }
         syncDebounce = work
         watchQueue.asyncAfter(deadline: .now() + 0.75, execute: work)
+    }
+
+    func watchNames(_ names: FilenameMatches, receive: @escaping @MainActor @Sendable ([String]) -> Void) {
+        watchQueue.async { [self] in
+            recentSearch = (names, receive)
+            publishRecent()
+        }
+    }
+
+    func stopWatchingNames() {
+        watchQueue.async { [self] in recentSearch = nil }
+    }
+
+    private func publishRecent() {
+        guard let (names, receive) = recentSearch else { return }
+        let paths = names.ranked(recentPaths).lazy.filter { FileManager.default.fileExists(atPath: $0) }
+        let matches = Array(paths.prefix(24))
+        DispatchQueue.main.async { receive(matches) }
     }
 
     private func requestSync() {
@@ -834,8 +878,10 @@ nonisolated final class Engine: @unchecked Sendable {
     func search(_ text: String, vector: QueryVector?, prefixLast: Bool, kinds: Set<FileKind>? = nil,
                 limit: Int = 40, code: Bool = false) async -> [SearchHit] {
         if code { return await searchCode(text, vector: vector, prefixLast: prefixLast, limit: limit) }
+        let submitted = Date()
         return await withCheckedContinuation { continuation in
             searchQueue.async { [self] in
+                let began = Date()
                 var values = vector?.values
                 if let vector, let indexed = searcher?.vectorSource, indexed != vector.source {
                     if !warnedAboutSource {
@@ -846,6 +892,7 @@ nonisolated final class Engine: @unchecked Sendable {
                 }
                 let hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
                                                  prefixLast: prefixLast)
+                let ranked = Date()
                 // Only files that are searched (`FolderSelection`'s rule, as the crawler walks them) and of types not
                 // skipped: a removed folder's rows (or a newly skipped type's) can outlive it until a helper syncs
                 // (indexing was paused, or the app quit first).
@@ -853,11 +900,16 @@ nonisolated final class Engine: @unchecked Sendable {
                     (self.roots, self.excluded, Set(self.excludedTypes))
                 }
                 let folders = chosen.map(\.path), skipped = excluded.map(\.path)
-                continuation.resume(returning: (hits ?? []).filter { hit in
+                let visible = (hits ?? []).filter { hit in
                     FolderSelection.isSearched(hit.path, folders: folders, skipped: skipped)
                         && !types.contains((hit.path as NSString).pathExtension.lowercased())
                         && FileManager.default.fileExists(atPath: hit.path)
-                })
+                }
+                if Date().timeIntervalSince(submitted) > 0.2 {
+                    log("slow search: queued \(ms(since: submitted, until: began)), "
+                        + "ranked \(ms(since: began, until: ranked)), filtered \(ms(since: ranked))")
+                }
+                continuation.resume(returning: visible)
             }
         }
     }
@@ -952,37 +1004,6 @@ nonisolated final class Engine: @unchecked Sendable {
 
     // MARK: Query encoder
 
-    /// Gets meaning search ready as the panel opens: starts the query encoder (~0.35 s cold) and loads the vectors,
-    /// in parallel, so both are usually done by the time you've typed a few words.
-    func prewarm() {
-        encoderQueue.async { [self] in
-            encoderFailed = false   // opening the panel is a fresh chance
-            if runningEncoder() != nil { scheduleIdleExit() }
-        }
-        searchQueue.async { [self] in
-            guard let searcher, !searcher.vectorsLoaded else { return }
-            let started = Date()
-            do {
-                try searcher.reload()
-                log("engine: \(searcher.vectorCount) vectors loaded in \(ms(since: started))")
-            } catch {
-                log("can't load vectors: \(error)")
-            }
-        }
-    }
-
-    /// Embeds what's typed so far, right away, and caches it. The panel calls this on every keystroke: the GPU stays
-    /// awake (after even 150 ms idle a query takes ~19 ms instead of ~6), and when typing pauses the vector is
-    /// usually ready. Skipped when newer text arrives before its turn.
-    func embedAhead(_ text: String, code: Bool = false) {
-        let key = Self.cacheKey(text, code: code)
-        lock.withLock { newestTyped = key }
-        encoderQueue.async { [self] in
-            guard lock.withLock({ newestTyped }) == key else { return }
-            _ = vector(for: text, code: code)
-        }
-    }
-
     /// A query's vector depends on its prompt: a search of code (`Prompts.codeQuery`) or of everything else.
     private static func cacheKey(_ text: String, code: Bool) -> String { code ? "code\u{0}" + text : text }
 
@@ -990,11 +1011,14 @@ nonisolated final class Engine: @unchecked Sendable {
     /// text that's no longer the newest typed: its results would be thrown away.
     func embedQuery(_ text: String, code: Bool = false) async -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
+        lock.withLock { newestTyped = key }
         return await withCheckedContinuation { continuation in
             encoderQueue.async { [self] in
                 if vectorCache[key] == nil, let newest = lock.withLock({ newestTyped }), newest != key {
                     return continuation.resume(returning: nil)
                 }
+                // Searcher loads just the active index on the first real vector query.
+                encoderFailed = false
                 continuation.resume(returning: vector(for: text, code: code))
             }
         }
@@ -1002,9 +1026,11 @@ nonisolated final class Engine: @unchecked Sendable {
 
     private func vector(for text: String, code: Bool) -> QueryVector? {
         let key = Self.cacheKey(text, code: code)
-        if let cached = vectorCache[key] { return cached }
-        guard let worker = runningEncoder() else { return nil }
+        if let cached = vectorCache[key] { scheduleIdleExit(); return cached }
+        guard let worker = runningEncoder(code: code) else { return nil }
         defer { scheduleIdleExit() }
+        // A newer edit may have arrived while the cold worker started.
+        guard lock.withLock({ newestTyped == key }) else { return nil }
         do {
             let values = try worker.embedTexts([code ? Prompts.codeQuery(text) : Prompts.query(text)]).first ?? []
             let vector = QueryVector(values: values, source: worker.info.vectorSource)
@@ -1017,13 +1043,24 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func runningEncoder() -> EmbeddingWorker? {
+    private func runningEncoder(code: Bool) -> EmbeddingWorker? {
         if let encoder { return encoder }
         guard !encoderFailed else { return nil }
         let python = try? WorkerConfig.fromEnvironment()
         // Still downloading: no meaning search yet, which isn't a failure.
         guard python != nil || FileManager.default.fileExists(
             atPath: modelsDirectory.appendingPathComponent(ModelFiles.text.name).path) else { return nil }
+        // The first semantic request needs both resources. Read only the active
+        // index while the helper starts, on the same queue as keyword reads.
+        searchQueue.async { [self] in
+            guard let active = code ? codeSearcher : searcher, !active.vectorsLoaded else { return }
+            let started = Date()
+            do {
+                try active.reload()
+                log("engine: loaded \(active.vectorCount) vectors in \(ms(since: started))")
+            }
+            catch { log("can't load vectors: \(error)") }
+        }
         update { $0.encoder = .starting }
         let started = Date()
         do {
@@ -1034,10 +1071,11 @@ nonisolated final class Engine: @unchecked Sendable {
             config.qos = .userInitiated
             let worker = try EmbeddingWorker(config, textOnly: true)
             encoder = worker
-            log("encoder: ready in \(ms(since: started)) (model load and warm-up \(worker.info.loadSeconds ?? 0) s)")
+            log("encoder: ready in \(ms(since: started)) (model load \(worker.info.loadSeconds ?? 0) s)")
             update { $0.encoder = .ready }
             return worker
         } catch {
+            releaseSearchVectors()
             encoderFailed = true
             log("encoder: can't start: \(error)")
             update { $0.encoder = .unavailable }
@@ -1046,27 +1084,38 @@ nonisolated final class Engine: @unchecked Sendable {
     }
 
     /// The encoder exits after `encoderIdleSeconds` without a query (its ~0.25 GB goes back to the system), and the
-    /// vectors go with it; keyword search keeps working, and the next panel open brings both back.
+    /// vectors go with it; keyword search keeps working, and the next semantic query brings both back.
     private func scheduleIdleExit() {
         encoderIdleExit?.cancel()
         let exit = DispatchWorkItem { [self] in
-            guard encoder != nil else { return }
-            log("encoder: idle for \(Int(encoderIdleSeconds)) s, stopping")
-            stopEncoder()
-            searchQueue.async { [self] in
-                searcher?.releaseVectors()
-                codeSearcher?.releaseVectors()
-                returnFreedMemory()
+            guard encoder != nil else {
+                // A post-idle cache hit reloads the search matrix without a worker.
+                releaseSearchVectors()
+                encoderIdleExit = nil
+                return
             }
+            log("encoder: idle for \(Int(encoderIdleSeconds)) s, stopping")
+            stopEncoder(keepRecent: true)
         }
         encoderIdleExit = exit
         encoderQueue.asyncAfter(deadline: .now() + encoderIdleSeconds, execute: exit)
     }
 
-    private func stopEncoder() {
+    private func releaseSearchVectors() {
+        searchQueue.async { [self] in
+            searcher?.releaseVectors()
+            codeSearcher?.releaseVectors()
+            returnFreedMemory()
+        }
+    }
+
+    private func stopEncoder(keepRecent: Bool = false) {
+        releaseSearchVectors()
         encoder?.close()
         encoder = nil
-        vectorCache.removeAll()
+        // A few recent query embeddings cost ~48 KiB. Always rerun ranking on
+        // the live index. Worker failures discard the entire cache.
+        vectorCache.trim(to: keepRecent ? 16 : 0)
         encoderIdleExit?.cancel()
         encoderIdleExit = nil
         update { $0.encoder = .stopped }
@@ -1092,9 +1141,11 @@ nonisolated struct QueryVectorCache {
         }
     }
 
-    mutating func removeAll() {
-        vectors = [:]
-        order = []
+    mutating func trim(to count: Int) {
+        guard order.count > count else { return }
+        let discard = order.count - count
+        for key in order.prefix(discard) { vectors[key] = nil }
+        order.removeFirst(discard)
     }
 }
 

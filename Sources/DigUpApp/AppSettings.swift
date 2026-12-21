@@ -22,7 +22,7 @@ nonisolated struct AppSettings: Sendable {
     /// Where the model files are downloaded to and loaded from (the helpers get it as DIGUP_MODELS).
     var modelsDirectory: URL
     var hotkey: String
-    /// On (the default), the big first pass of a folder (the backfill) runs on battery too; off, it waits for a
+    /// On, the big first pass of a folder (the backfill) runs on battery too; off (default), it waits for a
     /// charger. New files always index right away, and Low Power Mode or a hot Mac make the backfill wait either way.
     var indexOnBattery: Bool
     /// "Index only at set hours": off by default. Outside the hours no helper runs (no crawl, no new files, no
@@ -59,6 +59,10 @@ nonisolated struct AppSettings: Sendable {
         return defaults
     }()
 
+    static var searchNames: Bool {
+        defaults.object(forKey: "systemNames") == nil || defaults.bool(forKey: "systemNames")
+    }
+
     static func load() -> AppSettings {
         let defaults = Self.defaults
         return AppSettings(
@@ -70,7 +74,7 @@ nonisolated struct AppSettings: Sendable {
             indexDirectory: defaults.string(forKey: "indexDir").map(folderURL) ?? defaultIndexDirectory,
             modelsDirectory: defaults.string(forKey: "modelsDir").map(folderURL) ?? ModelFiles.installed,
             hotkey: defaults.string(forKey: "hotkey") ?? defaultHotkey,
-            indexOnBattery: defaults.object(forKey: "indexOnBattery") == nil || defaults.bool(forKey: "indexOnBattery"),
+            indexOnBattery: defaults.bool(forKey: "indexOnBattery"),
             indexHoursOn: defaults.bool(forKey: "indexHoursOn"),
             indexHours: IndexHours(
                 start: defaults.object(forKey: "indexHoursFrom") == nil ? IndexHours.night.start
@@ -78,7 +82,7 @@ nonisolated struct AppSettings: Sendable {
                 end: defaults.object(forKey: "indexHoursTo") == nil ? IndexHours.night.end
                     : defaults.integer(forKey: "indexHoursTo")),
             encoderIdleSeconds: defaults.object(forKey: "encoderIdleSeconds") == nil
-                ? 600 : max(1, defaults.double(forKey: "encoderIdleSeconds")),
+                ? 60 : max(1, defaults.double(forKey: "encoderIdleSeconds")),
             onboarded: defaults.bool(forKey: "onboarded"),
             codeRoots: folders(defaults, "codeRoots"),
             codeExcluded: folders(defaults, "codeExcludedFolders"),

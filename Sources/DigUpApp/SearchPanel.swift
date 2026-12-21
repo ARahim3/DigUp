@@ -18,7 +18,8 @@ enum SearchPhase: Equatable {
 ///
 /// Every keystroke shows keyword results at once (file names, OCR and document text, the last word as a prefix).
 /// After a short pause in typing the query is embedded and the full hybrid results replace them. Results far weaker
-/// than the best one are folded under "N weaker matches".
+/// than the best one are folded under "N weaker matches". Apps the query names (`AppLauncher`) come first, at once,
+/// so that ↩ launches one as in Spotlight.
 @Observable
 final class SearchPanelController {
     static let width: CGFloat = 780
@@ -26,7 +27,7 @@ final class SearchPanelController {
     static let fieldHeight: CGFloat = 56
     static let expandedHeight: CGFloat = 480
     static let rowsPerGroup = 6
-    static let typingPause: Duration = .milliseconds(120)
+    static let typingPause: Duration = .milliseconds(230)
     /// It fades in and out, like Spotlight's panel.
     static let fadeIn: TimeInterval = 0.15
     static let fadeOut: TimeInterval = 0.12
@@ -36,6 +37,13 @@ final class SearchPanelController {
     var query = "" {
         didSet { if query != oldValue { queryChanged() } }
     }
+    private(set) var answer: QuickAnswer?
+    @ObservationIgnored private let lookup = MetadataNames()
+    @ObservationIgnored private let partialLookup = MetadataNames()
+    @ObservationIgnored private var recent: [String] = []
+    @ObservationIgnored private var exact: [String] = []
+    @ObservationIgnored private var partial: [String] = []
+    @ObservationIgnored private var names: [ResultRow] = []
     private(set) var results = ResultSet.empty
     private(set) var showWeaker = false
     private(set) var selection: String?
@@ -51,9 +59,10 @@ final class SearchPanelController {
     @ObservationIgnored private var window: SearchPanelWindow?
     @ObservationIgnored weak var field: NSTextField?
     @ObservationIgnored private var generation = 0
-    /// The generation whose final (meaning) results are showing; late keyword results must not replace them.
-    @ObservationIgnored private var finalGeneration = -1
+    @ObservationIgnored private var nameTask: Task<Void, Never>?
     @ObservationIgnored private var meaningTask: Task<Void, Never>?
+    /// The apps the query names: the first group, whatever the index finds.
+    @ObservationIgnored private var apps: [ResultRow] = []
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var mouseMonitor: Any?
     @ObservationIgnored private var resignObserver: NSObjectProtocol?
@@ -77,6 +86,8 @@ final class SearchPanelController {
         self.app = app
         model = app.model
         engine = app.engine
+        AppLauncher.shared.onChange = { [weak self] in self?.appsChanged() }
+        AppLauncher.shared.refresh()
     }
 
     var isVisible: Bool { window?.isVisible == true && !fading }
@@ -100,9 +111,12 @@ final class SearchPanelController {
     func show() {
         let started = Date()
         shownAt = started
-        engine.prewarm()
+        AppLauncher.shared.refresh()
         let window = self.window ?? makeWindow()
-        placeWindow(window)
+        window.place(height: desiredHeight, on: SearchPanelWindow.pointerScreen)
+        if !query.isEmpty, !isCode, answer == nil {
+            findNames(query.trimmingCharacters(in: .whitespacesAndNewlines), generation: generation)
+        }
         if AppController.offscreen { return }
         // With a window open the app is regular (it has the Dock icon), and a regular app's windows don't join another
         // app's fullscreen Space: the panel would stay on the desktop it was last shown on, and macOS would switch
@@ -123,6 +137,8 @@ final class SearchPanelController {
             context.duration = Self.fadeIn
             window.animator().alphaValue = 1
         }
+        // SwiftUI may not have created the field at the first presentation.
+        if field == nil { window.contentView?.layoutSubtreeIfNeeded() }
         if let field {
             window.makeFirstResponder(field)
             field.currentEditor()?.selectAll(nil)   // like Spotlight: the last query, selected
@@ -140,9 +156,18 @@ final class SearchPanelController {
     }
 
     func hide() {
+        generation += 1
+        nameTask?.cancel()
+        meaningTask?.cancel()
+        stopNames()
+        // A cancelled lookup cannot finish on reopen. Clear it so the same text can be retried.
+        if phase == .words || (phase == .empty && !query.isEmpty) || (answer != nil && answer?.value == nil) {
+            query = ""
+        }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
+        window?.cancelPanelDrag()
         removeKeyMonitor()
         PreviewPlayback.shared.stop()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
@@ -180,13 +205,22 @@ final class SearchPanelController {
         generation += 1
         let current = generation
         typedAt = Date()
+        let edited = ContinuousClock.now
         navigated = false
+        nameTask?.cancel()
         meaningTask?.cancel()
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let codeText = CodeQuery.text(of: typed)
         isCode = codeText != nil
         let code = isCode
         let text = codeText ?? typed
+        apps = []
+        names = []
+        answer = nil
+        stopNames()
+        showWeaker = false
+        results = .empty
+        selection = nil
         guard !typed.isEmpty else {
             results = .empty
             selection = nil
@@ -202,32 +236,73 @@ final class SearchPanelController {
             resizeWindow()
             return
         }
-        // Words now. The last word is probably half-typed, so it matches as a prefix.
-        Task {
-            let started = Date()
-            let hits = await engine.search(text, vector: nil, prefixLast: true, code: code)
-            guard current == generation, finalGeneration != current else { return }
-            show(hits, query: text, phase: .words)
-            log("search \"\(typed)\": words \(hits.count) hits in \(ms(since: started))")
+        if !code, quickAnswer(typed, generation: current) {
+            phase = .meaning
+            resizeWindow()
+            if answer?.value != nil { onFinalResults?() }
+            return
         }
-        // Meaning results show once typing pauses, but they're computed now (embedding, then search), so they're
-        // ready by then: the pause is the whole wait.
-        engine.embedAhead(text, code: code)
-        let showAt = ContinuousClock.now + Self.typingPause   // counted from the keystroke, not from when the task runs
+        // Start the index read while the main actor ranks apps and lays out shortcuts.
+        let keywordSearch = Task.detached(priority: .userInitiated) { [engine] in
+            await engine.search(text, vector: nil, prefixLast: true, code: code)
+        }
+        apps = code ? [] : shortcuts(typed)
+        // Expand immediately for actionable shortcuts. Otherwise let show() size the
+        // panel with the first results instead of laying out an empty list first.
+        if phase != .empty || !apps.isEmpty { phase = .words }
+        if !apps.isEmpty {
+            results = results.withApps(apps, names: names)
+            selection = rowIDs.first
+            resizeWindow()
+        }
+        if !code { findNames(typed, generation: current) }
+        // Publish keywords independently so a warm encoder can run during the
+        // index read. Await this task before publishing any final results.
+        let publishedWords = Task {
+            let words = await keywordSearch.value
+            if current == generation { show(words, query: text, phase: .words) }
+            return words.isEmpty
+        }
         meaningTask = Task {
+            guard !Task.isCancelled, current == generation else { return }
+            // Short prefixes and partially typed calculations are often quick actions.
+            let tentative = typed.count < 3 || typed.first?.isNumber == true
+            let pause: Duration = tentative ? Self.typingPause : .milliseconds(20)
+            try? await Task.sleep(until: edited + pause, clock: .continuous)
+            guard !Task.isCancelled, current == generation else { return }
+            // On login an app title can arrive before the first scan has published any names.
+            // Give it the same bounded grace period as app matches when the index has no hits.
+            var waitForApp = !apps.isEmpty
+            if !code && AppLauncher.shared.discoveringApps {
+                let noWords = await publishedWords.value
+                guard !Task.isCancelled, current == generation else { return }
+                waitForApp = !apps.isEmpty || (noWords && AppLauncher.shared.discoveringApps)
+            }
+            if waitForApp {
+                _ = await publishedWords.value
+                try? await Task.sleep(until: edited + .milliseconds(735), clock: .continuous)
+                guard !Task.isCancelled, current == generation else { return }
+            }
+            if !code && (apps.first?.settingsLink != nil || apps.contains(where: {
+                $0.name.caseInsensitiveCompare(typed) == .orderedSame
+            })) {
+                phase = .meaning
+                onFinalResults?()
+                return
+            }
             let embedStarted = Date()
             let vector = await engine.embedQuery(text, code: code)
+            let embedded = Date()
+            _ = await publishedWords.value
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
             let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
             let searched = Date()
-            try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
-            finalGeneration = current
             show(hits, query: text, phase: vector == nil ? .wordsOnly : .meaning)
             let shown = Date(), keystroke = typedAt
             log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(hits.count) hits "
-                + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: searchStarted)) · "
+                + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: embedded)) · "
                 + "search \(ms(since: searchStarted, until: searched)) · shown \(ms(since: keystroke, until: shown)) after "
                 + "the last keystroke")
             DispatchQueue.main.async {
@@ -241,14 +316,108 @@ final class SearchPanelController {
     private func show(_ hits: [SearchHit], query: String, phase: SearchPhase) {
         // Code is one group: it gets the room of all of them.
         results = ResultSet(hits, query: query, rowsPerGroup: isCode ? Self.rowsPerGroup * 3 : Self.rowsPerGroup)
+            .withApps(apps, names: names)
         if !navigated { showWeaker = false }
         // Follow the top hit until you pick something with the arrow keys.
         if !navigated || !rowIDs.contains(where: { $0 == selection }) {
             selection = rowIDs.first
         }
         self.phase = phase
+        if onFinalResults != nil {
+            log("benchmark: \(phase) \(hits.count) hits in \(ms(since: typedAt))")
+        }
         resizeWindow()
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { updateQuickLook() }
+    }
+
+    private func quickAnswer(_ text: String, generation current: Int) -> Bool {
+        if let result = QuickTools.calculate(text) {
+            answer = QuickAnswer(value: QuickTools.number(result), detail: "Calculator")
+        } else if let conversion = QuickTools.convert(text) {
+            switch conversion {
+            case .result(let value):
+                answer = QuickAnswer(value: value, detail: "Unit conversion")
+            case .currency(let amount, let from, let to):
+                answer = QuickAnswer(value: nil, detail: "Looking up rates…")
+                meaningTask = Task {
+                    try? await Task.sleep(for: .milliseconds(220))
+                    guard !Task.isCancelled else { return }
+                    let result = await CurrencyRates.answer(amount, from, to)
+                    guard !Task.isCancelled, current == generation else { return }
+                    answer = result
+                    onFinalResults?()
+                }
+            }
+        } else { return false }
+        return true
+    }
+
+    private func stopNames() {
+        lookup.stop()
+        partialLookup.stop()
+        engine.stopWatchingNames()
+        recent = []
+        exact = []
+        partial = []
+    }
+
+    private func findNames(_ typed: String, generation current: Int) {
+        guard !typed.isEmpty, typed.count <= 255, AppSettings.searchNames else {
+            if !names.isEmpty {
+                names = []
+                refreshLocal()
+            }
+            return
+        }
+        nameTask = Task {
+            try? await Task.sleep(for: .milliseconds(135))
+            guard !Task.isCancelled, current == generation else { return }
+            let match = FilenameMatches(typed)
+            engine.watchNames(match) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.recent = paths
+                self.mergeNames(match)
+            }
+            lookup.start(match, partial: false) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.exact = paths
+                self.mergeNames(match)
+            }
+            partialLookup.start(match, partial: true) { [weak self] paths in
+                guard let self, self.generation == current else { return }
+                self.partial = paths
+                self.mergeNames(match)
+            }
+        }
+    }
+
+    private func mergeNames(_ match: FilenameMatches) {
+        let paths = Array(match.ranked(recent + exact + partial).prefix(24))
+        guard paths != names.map(\.id) else { return }
+        names = paths.map { ResultRow(local: URL(fileURLWithPath: $0, isDirectory: false)) }
+        refreshLocal()
+    }
+
+    private func shortcuts(_ typed: String) -> [ResultRow] {
+        var rows = AppLauncher.shared.matches(typed)
+        if let pane = SettingsLinks.match(QuickTools.variants(typed)) { rows.insert(pane, at: 0) }
+        return rows
+    }
+
+    private func appsChanged() {
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !isCode, answer == nil else { return }
+        apps = shortcuts(typed)
+        refreshLocal()
+    }
+
+    private func refreshLocal() {
+        results = results.withApps(apps, names: names)
+        if !navigated || !rowIDs.contains(where: { $0 == selection }) { selection = rowIDs.first }
+        if !results.isEmpty, phase == .empty {
+            phase = .words
+            resizeWindow()
+        }
     }
 
     func toggleWeaker() {
@@ -265,10 +434,13 @@ final class SearchPanelController {
             return self.handle(event) ? nil : event
         }
         // A click back in the search field: Space types again (after a click on a result, it previewed).
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let field, event.window === field.window else { return event }
-            if field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { navigated = false }
-            return event
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            guard let self, let window, event.window === window else { return event }
+            if event.type == .leftMouseDown, let field,
+               field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { navigated = false }
+            return window.handlePanelDrag(event, field: field) ? nil : event
         }
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
@@ -376,8 +548,13 @@ final class SearchPanelController {
 
     /// ↩: the file in its app, at the page or moment that matched when the app can be told where.
     func openSelected() {
+        if answer?.value != nil { copySelected(); hide(); return }
         guard let row = selectedRow else { return }
-        engine.open(row)
+        if let link = row.settingsLink {
+            if !Opener.dryRun && !NSWorkspace.shared.open(link) { NSWorkspace.shared.open(row.url) }
+        } else if row.isLocalName {
+            if !Opener.dryRun { NSWorkspace.shared.open(row.url) }
+        } else { engine.open(row) }
         hide()
     }
 
@@ -388,6 +565,12 @@ final class SearchPanelController {
     }
 
     func copySelected() {
+        if let value = answer?.value {
+            pasteboard.clearContents()
+            pasteboard.setString(value, forType: .string)
+            flash("Copied " + value)
+            return
+        }
         guard let row = selectedRow else { return }
         pasteboard.clearContents()
         // As a file, like ⌘C in Finder: paste into a folder, a chat or a mail.
@@ -472,30 +655,17 @@ final class SearchPanelController {
     }
 
     private var desiredHeight: CGFloat {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.fieldHeight : Self.expandedHeight
+        if answer != nil { return 190 }
+        return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.fieldHeight : Self.expandedHeight
     }
 
-    /// Centered on the screen with the pointer, a little above the middle, like Spotlight.
-    private func placeWindow(_ window: NSWindow) {
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let top = area.maxY - area.height * 0.16
-        let height = desiredHeight
-        window.setFrame(NSRect(x: area.midX - Self.width / 2, y: top - height, width: Self.width, height: height),
-                        display: true)
-    }
-
-    /// Grows or shrinks downward, keeping the search field where it is.
+    /// Keep the preferred top edge, shifting up only while the results need room.
     private func resizeWindow() {
         guard let window else { return }
-        let height = desiredHeight
-        guard abs(window.frame.height - height) > 0.5 else { return }
-        // Not in the middle of a SwiftUI update: resizing from inside one sizes the view wrong.
-        DispatchQueue.main.async {
-            var frame = window.frame
-            frame.origin.y += frame.height - height
-            frame.size.height = height
-            window.setFrame(frame, display: true)
+        // Resize outside the SwiftUI update, using the latest query if it changed again.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, abs(window.frame.height - self.desiredHeight) > 0.5 else { return }
+            window.place(height: self.desiredHeight, on: window.screen)
         }
     }
 
@@ -503,21 +673,24 @@ final class SearchPanelController {
     /// inside it, since NSGlassEffectView resizes its contentView itself.
     private static func background(containing content: NSView) -> NSView {
         let radius: CGFloat = 18
-        let backdrop: NSView
+        #if canImport(AppKit, _version: 2600)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.cornerRadius = radius
-            backdrop = glass
-        } else {
-            let effect = NSVisualEffectView()
-            effect.material = .popover
-            effect.state = .active
-            effect.blendingMode = .behindWindow
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = radius
-            effect.layer?.masksToBounds = true
-            backdrop = effect
+            return containerView(glass, content)
         }
+        #endif
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = radius
+        effect.layer?.masksToBounds = true
+        return containerView(effect, content)
+    }
+
+    private static func containerView(_ backdrop: NSView, _ content: NSView) -> NSView {
         let container = NSView()
         for view in [backdrop, content] {
             view.frame = container.bounds
@@ -555,6 +728,81 @@ final class SearchPanelWindow: NSPanel, QLPreviewPanelDataSource {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    static var pointerScreen: NSScreen? {
+        NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
+
+    private var drag: (start: NSPoint, origin: NSPoint)?
+    private var moved = false
+
+    private static func positionKey(_ screen: NSScreen) -> String {
+        let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        return "panelPosition." + (number?.stringValue ?? "main")
+    }
+
+    func place(height: CGFloat, on screen: NSScreen?) {
+        guard let screen = screen ?? Self.pointerScreen else { return }
+        let area = screen.visibleFrame
+        let saved = AppSettings.defaults.dictionary(forKey: Self.positionKey(screen))
+        let left = (saved?["left"] as? Double) ?? (area.width - SearchPanelController.width) / 2
+        let down = (saved?["down"] as? Double) ?? area.height * 0.16
+        let origin = NSPoint(x: area.minX + left, y: area.maxY - down - height)
+        let size = NSSize(width: SearchPanelController.width, height: height)
+        setFrame(Self.fitted(origin, size: size, in: area), display: true)
+    }
+
+    private static func fitted(_ origin: NSPoint, size: NSSize, in area: NSRect) -> NSRect {
+        let x = max(area.minX, min(origin.x, area.maxX - size.width))
+        let y = min(area.maxY - size.height, max(area.minY, origin.y))
+        return NSRect(origin: NSPoint(x: x, y: y), size: size)
+    }
+
+    func cancelPanelDrag() {
+        drag = nil
+        moved = false
+    }
+
+    /// Only claim drags that start in the header. Let the field editor handle
+    /// selections and marked text, and leave file drags to the results list.
+    func handlePanelDrag(_ event: NSEvent, field: NSTextField?) -> Bool {
+        let point = event.locationInWindow
+        let mouse = convertPoint(toScreen: point)
+        if event.type == .leftMouseDown {
+            cancelPanelDrag()
+            guard point.y >= frame.height - SearchPanelController.fieldHeight else { return false }
+            if let field, field.bounds.contains(field.convert(point, from: nil)),
+               !field.stringValue.isEmpty || (field.currentEditor() as? NSTextView)?.hasMarkedText() == true {
+                return false
+            }
+            if event.clickCount == 2, point.x < 52, let screen {
+                AppSettings.defaults.removeObject(forKey: Self.positionKey(screen))
+                place(height: frame.height, on: screen)
+                return true
+            }
+            drag = (mouse, frame.origin)
+            return true
+        }
+        guard let drag else { return false }
+        if event.type == .leftMouseUp {
+            defer { cancelPanelDrag() }
+            if moved, let screen {
+                let area = screen.visibleFrame
+                let position = ["left": frame.minX - area.minX, "down": area.maxY - frame.maxY]
+                AppSettings.defaults.set(position, forKey: Self.positionKey(screen))
+            }
+            if let field, field.currentEditor() == nil { makeFirstResponder(field) }
+            return true
+        }
+        let dx = mouse.x - drag.start.x, dy = mouse.y - drag.start.y
+        guard moved || hypot(dx, dy) >= 3 else { return true }
+        moved = true
+        let origin = NSPoint(x: drag.origin.x + dx, y: drag.origin.y + dy)
+        if let target = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? screen {
+            setFrameOrigin(Self.fitted(origin, size: frame.size, in: target.visibleFrame).origin)
+        }
+        return true
+    }
 
     // Quick Look asks the responder chain who controls it; the panel does. (These come from a nonisolated NSObject
     // category; Quick Look calls them on the main thread.)

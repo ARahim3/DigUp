@@ -201,6 +201,9 @@ private struct SettingsPane: View {
 
 private struct GeneralSettings: View {
     @Bindable var state: SettingsState
+    @AppStorage("currencyOnline", store: AppSettings.defaults) private var currencyOnline = true
+    @AppStorage("systemNames", store: AppSettings.defaults) private var systemNames = true
+    @AppStorage(AppLauncher.settingKey, store: AppSettings.defaults) private var searchApps = true
 
     var body: some View {
         Form {
@@ -218,6 +221,19 @@ private struct GeneralSettings: View {
                 }
             }
             Section {
+                Toggle("Find recent files and partial names, including Spotlight matches outside chosen folders", isOn: $systemNames)
+                Toggle("Download daily currency rates on demand (Frankfurter)", isOn: $currencyOnline)
+                Toggle(isOn: $searchApps) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Find apps by name")
+                        Text("Apps whose names you type come first in the search panel, and Return opens the top one.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Section {
                 Toggle(isOn: Binding(get: { state.launchAtLogin }, set: { on in
                     state.loginProblem = state.app.setLaunchAtLogin(on)
                     state.launchAtLogin = state.app.launchesAtLogin
@@ -231,25 +247,7 @@ private struct GeneralSettings: View {
                 }
             }
             Section {
-                Toggle(isOn: Binding(get: { state.checksForUpdates }, set: { on in
-                    state.app.updates.automaticallyChecks = on
-                    state.checksForUpdates = on
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Check for updates automatically")
-                        Text("Once a day DigUp asks GitHub for its newest version; nothing about your files is sent. "
-                             + "Updates install with one click.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                LabeledContent {
-                    Button("Check Now") { state.app.updates.checkNow() }
-                } label: {
-                    Text(state.model.updateAvailable.map { "DigUp \($0) is available" }
-                         ?? "DigUp \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                }
+                Button("View fork updates on GitHub") { state.app.updates.checkNow() }
             }
         }
         .formStyle(.grouped)
@@ -625,8 +623,8 @@ private struct StorageSettings: View {
             }
             Section("Privacy") {
                 Text("DigUp reads the folders you choose and keeps what it learns in its index, on this Mac. "
-                     + "It goes online only to download its model, once, and to check for updates (General), "
-                     + "which sends nothing about your files.")
+                     + "Spotlight can match names across your Mac. The model and optional daily rates download online. "
+                     + "Currency lookups download a fixed table without sending the query.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -2,7 +2,7 @@ DigUp includes code from these projects. Thank you.
 
 ================================================================================
 llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), the embedding runtime,
-linked into DigUp's helper (with one small change, in scripts/llama.cpp-no-logits.patch)
+linked into DigUp's helper (with scripts/llama.cpp-no-logits.patch and scripts/llama.cpp-startup.patch)
 ================================================================================
 
 MIT License

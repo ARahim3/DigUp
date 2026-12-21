@@ -285,16 +285,15 @@ final class SearchModel {
             codePhase = engine.hasCode ? .codeHint : .codeOff
             return
         }
-        engine.prewarm()
-        engine.embedAhead(text, code: code)
         let filter = self.filter
         let showAt = ContinuousClock.now + SearchPanelController.typingPause
         if code {
             task = Task {
+                try? await Task.sleep(until: showAt, clock: .continuous)
+                guard !Task.isCancelled, current == generation else { return }
                 let vector = await engine.embedQuery(text, code: true)
                 guard !Task.isCancelled, current == generation else { return }
                 let hits = await engine.search(text, vector: vector, prefixLast: false, limit: 120, code: true)
-                try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
                 guard !Task.isCancelled, current == generation else { return }
                 counts = [.code: Searcher.strongCount(hits)]
                 results = ResultSet(hits, query: text)
@@ -306,12 +305,13 @@ final class SearchModel {
             return
         }
         task = Task {
+            try? await Task.sleep(until: showAt, clock: .continuous)
+            guard !Task.isCancelled, current == generation else { return }
             let vector = await engine.embedQuery(text)
             guard !Task.isCancelled, current == generation else { return }
             let all = await engine.search(text, vector: vector, prefixLast: false, limit: 120)
             let shown = filter == nil ? all : await engine.search(text, vector: vector, prefixLast: false,
                                                                     kinds: filter!.kinds, limit: 120)
-            try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             var counts: [ResultGroupKind: Int] = [:]
             for hit in all.prefix(Searcher.strongCount(all)) { counts[ResultGroupKind(hit.kind), default: 0] += 1 }
