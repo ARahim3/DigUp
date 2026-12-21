@@ -113,7 +113,7 @@ final class SearchPanelController {
         shownAt = started
         AppLauncher.shared.refresh()
         let window = self.window ?? makeWindow()
-        placeWindow(window)
+        window.place(height: desiredHeight, on: SearchPanelWindow.pointerScreen)
         if !query.isEmpty, !isCode, answer == nil {
             findNames(query.trimmingCharacters(in: .whitespacesAndNewlines), generation: generation)
         }
@@ -137,6 +137,8 @@ final class SearchPanelController {
             context.duration = Self.fadeIn
             window.animator().alphaValue = 1
         }
+        // SwiftUI may not have created the field at the first presentation.
+        if field == nil { window.contentView?.layoutSubtreeIfNeeded() }
         if let field {
             window.makeFirstResponder(field)
             field.currentEditor()?.selectAll(nil)   // like Spotlight: the last query, selected
@@ -165,6 +167,7 @@ final class SearchPanelController {
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
+        window?.cancelPanelDrag()
         removeKeyMonitor()
         PreviewPlayback.shared.stop()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
@@ -431,10 +434,13 @@ final class SearchPanelController {
             return self.handle(event) ? nil : event
         }
         // A click back in the search field: Space types again (after a click on a result, it previewed).
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let field, event.window === field.window else { return event }
-            if field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { navigated = false }
-            return event
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            guard let self, let window, event.window === window else { return event }
+            if event.type == .leftMouseDown, let field,
+               field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { navigated = false }
+            return window.handlePanelDrag(event, field: field) ? nil : event
         }
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
@@ -653,27 +659,13 @@ final class SearchPanelController {
         return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.fieldHeight : Self.expandedHeight
     }
 
-    /// Centered on the screen with the pointer, a little above the middle, like Spotlight.
-    private func placeWindow(_ window: NSWindow) {
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let top = area.maxY - area.height * 0.16
-        let height = desiredHeight
-        window.setFrame(NSRect(x: area.midX - Self.width / 2, y: top - height, width: Self.width, height: height),
-                        display: true)
-    }
-
-    /// Grows or shrinks downward, keeping the search field where it is.
+    /// Keep the preferred top edge, shifting up only while the results need room.
     private func resizeWindow() {
         guard let window else { return }
-        let height = desiredHeight
-        guard abs(window.frame.height - height) > 0.5 else { return }
-        // Not in the middle of a SwiftUI update: resizing from inside one sizes the view wrong.
-        DispatchQueue.main.async {
-            var frame = window.frame
-            frame.origin.y += frame.height - height
-            frame.size.height = height
-            window.setFrame(frame, display: true)
+        // Resize outside the SwiftUI update, using the latest query if it changed again.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, abs(window.frame.height - self.desiredHeight) > 0.5 else { return }
+            window.place(height: self.desiredHeight, on: window.screen)
         }
     }
 
@@ -736,6 +728,81 @@ final class SearchPanelWindow: NSPanel, QLPreviewPanelDataSource {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    static var pointerScreen: NSScreen? {
+        NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
+
+    private var drag: (start: NSPoint, origin: NSPoint)?
+    private var moved = false
+
+    private static func positionKey(_ screen: NSScreen) -> String {
+        let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        return "panelPosition." + (number?.stringValue ?? "main")
+    }
+
+    func place(height: CGFloat, on screen: NSScreen?) {
+        guard let screen = screen ?? Self.pointerScreen else { return }
+        let area = screen.visibleFrame
+        let saved = AppSettings.defaults.dictionary(forKey: Self.positionKey(screen))
+        let left = (saved?["left"] as? Double) ?? (area.width - SearchPanelController.width) / 2
+        let down = (saved?["down"] as? Double) ?? area.height * 0.16
+        let origin = NSPoint(x: area.minX + left, y: area.maxY - down - height)
+        let size = NSSize(width: SearchPanelController.width, height: height)
+        setFrame(Self.fitted(origin, size: size, in: area), display: true)
+    }
+
+    private static func fitted(_ origin: NSPoint, size: NSSize, in area: NSRect) -> NSRect {
+        let x = max(area.minX, min(origin.x, area.maxX - size.width))
+        let y = min(area.maxY - size.height, max(area.minY, origin.y))
+        return NSRect(origin: NSPoint(x: x, y: y), size: size)
+    }
+
+    func cancelPanelDrag() {
+        drag = nil
+        moved = false
+    }
+
+    /// Only claim drags that start in the header. Let the field editor handle
+    /// selections and marked text, and leave file drags to the results list.
+    func handlePanelDrag(_ event: NSEvent, field: NSTextField?) -> Bool {
+        let point = event.locationInWindow
+        let mouse = convertPoint(toScreen: point)
+        if event.type == .leftMouseDown {
+            cancelPanelDrag()
+            guard point.y >= frame.height - SearchPanelController.fieldHeight else { return false }
+            if let field, field.bounds.contains(field.convert(point, from: nil)),
+               !field.stringValue.isEmpty || (field.currentEditor() as? NSTextView)?.hasMarkedText() == true {
+                return false
+            }
+            if event.clickCount == 2, point.x < 52, let screen {
+                AppSettings.defaults.removeObject(forKey: Self.positionKey(screen))
+                place(height: frame.height, on: screen)
+                return true
+            }
+            drag = (mouse, frame.origin)
+            return true
+        }
+        guard let drag else { return false }
+        if event.type == .leftMouseUp {
+            defer { cancelPanelDrag() }
+            if moved, let screen {
+                let area = screen.visibleFrame
+                let position = ["left": frame.minX - area.minX, "down": area.maxY - frame.maxY]
+                AppSettings.defaults.set(position, forKey: Self.positionKey(screen))
+            }
+            if let field, field.currentEditor() == nil { makeFirstResponder(field) }
+            return true
+        }
+        let dx = mouse.x - drag.start.x, dy = mouse.y - drag.start.y
+        guard moved || hypot(dx, dy) >= 3 else { return true }
+        moved = true
+        let origin = NSPoint(x: drag.origin.x + dx, y: drag.origin.y + dy)
+        if let target = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? screen {
+            setFrameOrigin(Self.fitted(origin, size: frame.size, in: target.visibleFrame).origin)
+        }
+        return true
+    }
 
     // Quick Look asks the responder chain who controls it; the panel does. (These come from a nonisolated NSObject
     // category; Quick Look calls them on the main thread.)
